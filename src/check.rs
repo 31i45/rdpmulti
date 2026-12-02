@@ -1,0 +1,130 @@
+//! 只读状态：当前主机能不能打、打了没有。需要管理员，但不需要 SYSTEM。
+
+use std::path::Path;
+
+use crate::errors::{AppError, AppResult};
+use crate::host::{HostProfile, Verdict};
+use crate::mem::ProcMem;
+use crate::plan::Plan;
+use crate::proc;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckState {
+    /// 当前进程里所有补丁已是目标字节
+    Applied,
+    /// 一个都没打
+    NotApplied,
+    /// 打了一部分
+    Partial(usize),
+    /// 环境不满足，无法判定
+    Unsupported(String),
+}
+
+#[derive(Debug)]
+pub struct Check {
+    pub total: usize,
+    pub state: CheckState,
+}
+
+pub fn require_admin() -> AppResult<()> {
+    if !proc::is_elevated() && !proc::is_system() {
+        return Err(AppError::Unsupported(
+            "check 需要管理员权限（读取系统进程内存）".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn run(host: &HostProfile, plan: Option<&Plan>, plan_path: &Path) -> AppResult<Check> {
+    require_admin()?;
+    if let Verdict::Unsupported(m) = host.verdict() {
+        return Ok(Check {
+            total: 0,
+            state: CheckState::Unsupported(m),
+        });
+    }
+
+    let Some(plan) = plan else {
+        return Ok(Check {
+            total: 0,
+            state: CheckState::Unsupported(format!(
+                "未找到 {}，请先运行 rdpmulti resolve",
+                plan_path.display()
+            )),
+        });
+    };
+    plan.validate(host, &host.module.pe)?;
+
+    if !host.service.running {
+        return Ok(Check {
+            total: plan.ops.len(),
+            state: CheckState::Unsupported("TermService 未运行，补丁未生效".into()),
+        });
+    }
+    let Some(pid) = host.service.pid else {
+        return Ok(Check {
+            total: plan.ops.len(),
+            state: CheckState::Unsupported("TermService 没有宿主进程".into()),
+        });
+    };
+    match proc::process_name(pid) {
+        Some(name) if name.eq_ignore_ascii_case("svchost.exe") => {}
+        Some(name) => {
+            return Ok(Check {
+                total: plan.ops.len(),
+                state: CheckState::Unsupported(format!(
+                    "承载 TermService 的进程 PID {pid} 是 {name}，不是 svchost.exe"
+                )),
+            })
+        }
+        None => {
+            return Ok(Check {
+                total: plan.ops.len(),
+                state: CheckState::Unsupported(format!("无法确认 PID {pid} 的进程映像名")),
+            })
+        }
+    }
+    let module = match proc::loaded_module(pid, "termsrv.dll") {
+        Ok(m) => m,
+        Err(_) => {
+            return Ok(Check {
+                total: plan.ops.len(),
+                state: CheckState::Unsupported("TermService 尚未加载 termsrv.dll".into()),
+            })
+        }
+    };
+    if !proc::same_path(&module.path, &host.module.path) {
+        return Ok(Check {
+            total: plan.ops.len(),
+            state: CheckState::Unsupported(format!(
+                "进程里的 termsrv.dll 不是 System32 中的那个：{}",
+                module.path
+            )),
+        });
+    }
+
+    let mem = ProcMem::open(pid)?;
+    let mut applied = 0usize;
+    for op in &plan.ops {
+        let addr = module.base + op.rva() as u64;
+        let Ok(current) = mem.read(addr, op.byte_len()) else {
+            continue;
+        };
+        if current == op.target() {
+            applied += 1;
+        }
+    }
+
+    let state = if applied == plan.ops.len() {
+        CheckState::Applied
+    } else if applied == 0 {
+        CheckState::NotApplied
+    } else {
+        CheckState::Partial(applied)
+    };
+
+    Ok(Check {
+        total: plan.ops.len(),
+        state,
+    })
+}

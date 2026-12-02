@@ -1,0 +1,152 @@
+//! 执行期：读 plan → 校验 → 写 → 回读 → 报告。零网络、零符号。
+
+use crate::errors::{AppError, AppResult};
+use crate::host::{HostProfile, Verdict};
+use crate::mem::ProcMem;
+use crate::plan::Plan;
+use crate::proc;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub written: usize,
+    pub total: usize,
+    pub already: bool,
+}
+
+enum OpState {
+    Pending,
+    Applied,
+}
+
+pub fn require_system() -> AppResult<()> {
+    if !proc::is_system() {
+        return Err(AppError::Unsupported(
+            "apply 需要 SYSTEM 身份（用计划任务或 psexec -s 运行）".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn run(host: &HostProfile, plan: &Plan) -> AppResult<Outcome> {
+    require_system()?;
+    if let Verdict::Unsupported(m) = host.verdict() {
+        return Err(AppError::Unsupported(m));
+    }
+    plan.validate(host, &host.module.pe)?;
+
+    let pid = proc::ensure_term_service_running()?;
+    match proc::process_name(pid) {
+        Some(name) if name.eq_ignore_ascii_case("svchost.exe") => {}
+        Some(name) => {
+            return Err(AppError::Unsupported(format!(
+                "承载 TermService 的进程 PID {pid} 是 {name}，不是 svchost.exe"
+            )))
+        }
+        None => {
+            return Err(AppError::Unsupported(format!(
+                "无法确认 PID {pid} 的进程映像名"
+            )))
+        }
+    }
+    let module = proc::wait_module_loaded(pid, "termsrv.dll")?;
+    if !proc::same_path(&module.path, &host.module.path) {
+        return Err(AppError::Unsupported(format!(
+            "进程里的 termsrv.dll 不是 System32 中的那个：{}",
+            module.path
+        )));
+    }
+    if module.size < host.module.size_of_image {
+        return Err(AppError::Verify(format!(
+            "内存映像大小 0x{:X} 小于磁盘 PE 的 0x{:X}，可能正在热修复",
+            module.size, host.module.size_of_image
+        )));
+    }
+
+    let mem = ProcMem::open(pid)?;
+
+    // 第一遍：全部读取并判定，冲突就整次拒绝，一个字节都不写。
+    let mut states = Vec::with_capacity(plan.ops.len());
+    let mut pending = 0usize;
+    for (i, op) in plan.ops.iter().enumerate() {
+        let addr = module.base + op.rva() as u64;
+        let current = mem.read(addr, op.byte_len())?;
+        let target = op.target();
+        let state = if current == target {
+            OpState::Applied
+        } else {
+            match op.expect() {
+                Some(exp) if exp == current => {
+                    pending += 1;
+                    OpState::Pending
+                }
+                Some(_) => {
+                    return Err(AppError::Verify(format!(
+                        "第 {} 项（RVA 0x{:X}）当前字节 {:02X?} 既不是期望也不是目标值",
+                        i + 1,
+                        op.rva(),
+                        current
+                    )))
+                }
+                None => {
+                    return Err(AppError::Verify(format!(
+                        "第 {} 项（RVA 0x{:X}）缺少 expect，拒绝覆盖未知字节",
+                        i + 1,
+                        op.rva()
+                    )))
+                }
+            }
+        };
+        states.push(state);
+    }
+
+    if pending == 0 {
+        return Ok(Outcome {
+            written: 0,
+            total: plan.ops.len(),
+            already: true,
+        });
+    }
+
+    // 第二遍：按顺序写，任何一项失败就逆序回滚。
+    let mut done: Vec<(u64, Vec<u8>)> = Vec::new();
+    for (i, op) in plan.ops.iter().enumerate() {
+        if matches!(states[i], OpState::Applied) {
+            continue;
+        }
+        let addr = module.base + op.rva() as u64;
+        let original = mem.read(addr, op.byte_len())?;
+        if let Err(e) = mem.write_code(addr, &op.target()) {
+            rollback(&mem, &done);
+            return Err(e);
+        }
+        done.push((addr, original));
+
+        match mem.read(addr, op.byte_len()) {
+            Ok(back) if back == op.target() => {}
+            Ok(back) => {
+                rollback(&mem, &done);
+                return Err(AppError::Write(format!(
+                    "第 {} 项回读不一致：{:02X?}",
+                    i + 1,
+                    back
+                )));
+            }
+            Err(e) => {
+                rollback(&mem, &done);
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(Outcome {
+        written: done.len(),
+        total: plan.ops.len(),
+        already: false,
+    })
+}
+
+fn rollback(mem: &ProcMem, done: &[(u64, Vec<u8>)]) {
+    for (addr, bytes) in done.iter().rev() {
+        let _ = mem.write_code(*addr, bytes);
+    }
+}
