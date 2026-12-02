@@ -38,6 +38,10 @@ function Show-Disclaimer {
 # PowerShell 5.1 在 param 默认值求值时可能还没有 $PSScriptRoot，统一放到脚本体内解析
 if (-not $ExePath) {
     $ExePath = Join-Path $PSScriptRoot '..\target\release\rdpmulti.exe'
+    # 发布包布局：rdpmulti.exe 与 scripts 同级
+    if (-not (Test-Path $ExePath)) {
+        $ExePath = Join-Path $PSScriptRoot '..\rdpmulti.exe'
+    }
 }
 if (-not $PlanPath) {
     $PlanPath = Join-Path $PSScriptRoot '..\plan.json'

@@ -107,20 +107,26 @@ Add-LocalGroupMember -Group $g -Member '你的账户名'
 
 所有脚本都会先打印免责声明并要求回车确认；自动化场景可加 `-Yes` 跳过确认。
 
-## 首次部署（推荐路径）
+## 快速开始（三条命令）
 
-在目标机仓库目录下依次执行。第 1 步普通用户即可，其余需管理员。
+在仓库目录或解压后的发布包目录执行。`prepare-env` 与 `install` 需管理员，`resolve` 普通用户即可。
 
 ```powershell
-# 1) 生成计划（普通用户即可；读取本机 termsrv.dll，可联网取符号）
-.\target\release\rdpmulti.exe resolve --out plan.json
+# 1) 准备环境：创建远程账户、开启远程桌面与防火墙（账户名可交互指定）
+powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1
 
-# 2) 安装并立即应用：复制 exe 与 plan.json、收紧 ACL、注册 SYSTEM 开机任务、
-#    启动任务完成一次 apply，最后自动执行 check
+# 2) 生成计划并部署（源码构建时把 $exe 换成 .\target\release\rdpmulti.exe）
+$exe = '.\rdpmulti.exe'
+& $exe resolve --out plan.json
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunNow
+
+# 3) 完成下面的「双端验证」后，清理测试环境
+powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1 -Remove
 ```
 
-`-RunNow` 结束时打印 `check exit=...`：`0` 表示补丁已生效（`4 项已应用`）。若提示二进制已变化或缺少计划，重新执行第 1 步再重跑安装。
+`resolve` 必须在本机执行：它按本机 `termsrv.dll` 的版本下载对应 PDB、生成 `plan.json`。**同一份 x64 exe 适用于所有受支持的 Windows 11 版本，不需要按系统版本重新编译**；换机器或 Windows 更新后重跑 `resolve` 即可。
+
+`-RunNow` 结束时打印 `check exit=...`：`0` 表示补丁已生效（`4 项已应用`）。若提示二进制已变化或缺少计划，重新执行第 2 步的 `resolve` 再重跑安装。
 
 不想立刻应用、只注册任务时，去掉 `-RunNow`，随后手动执行：
 
