@@ -1,71 +1,73 @@
 # rdpmulti
 
-在单台 Windows 11 上允许多个账户同时远程桌面，并保留本机控制台会话。补丁只写入运行中的 `termsrv.dll` 内存：不改磁盘文件、不改注册表、不安装服务或驱动，失败不留下副作用。
+> English | [简体中文](README.zh-CN.md)
 
-![手机端通过远程桌面连入后的画面：开始菜单显示远程账户 rdp_test](docs/mobile-rdp.jpg)
+Allow multiple accounts to connect over Remote Desktop to a single Windows 11 machine at the same time, while the local console session stays alive. The patch is written only into the memory of the running `termsrv.dll`: no files on disk, no registry changes, no services or drivers, and a failed attempt leaves nothing behind.
 
-> 设计与定位细节见 [实施计划](docs/implementation-plan.md)。使用前请阅读 [免责声明](DISCLAIMER.md)。
+![Remote desktop on a phone: the Start menu shows the rdp_test account](docs/mobile-rdp.jpg)
 
-## 使用前须知
+> Design notes are in [implementation-plan.md](docs/implementation-plan.md) (Chinese). Read [DISCLAIMER.md](DISCLAIMER.md) before use. CLI and script output are currently in Chinese.
 
-- 仅用于你**自有或已获授权**的设备。它会改变系统默认的远程会话限制，属于非官方支持的修改。
-- 系统更新后 `termsrv.dll` 会变化，需要重新生成计划；旧计划会被安全拒绝，不会误写。
-- 建议先用一个**测试账户**验证（可用 `scripts\prepare-env.ps1` 一键准备），确认符合预期后再用于日常账户。
-- 随时可回滚：`Restart-Service TermService` 会重建服务进程，补丁立即消失；彻底移除见「卸载与恢复」。
+## Before you start
 
-## 能力与边界
+- Use it only on devices you **own or are explicitly authorized to modify**. It changes the system's default remote session limit and is an unsupported modification.
+- Windows updates change `termsrv.dll`; regenerate the plan afterwards. An outdated plan is rejected safely and never written blindly.
+- Validate with a **test account** first (`scripts\prepare-env.ps1` can create one in one step) before using it with your daily account.
+- Rollback at any time: `Restart-Service TermService` rebuilds the service process and the patch disappears immediately. See "Uninstall and restore" for a full removal.
 
-- 多账户并发：不同本地账户各自拥有独立的远程会话。
-- 控制台保留：远程连接不会顶掉本机登录的会话。
-- 磁盘零改动：`termsrv.dll` 的 SHA-256 在应用前后完全一致。
-- 支持：Windows 11 客户端 x64（专业版、企业版、教育版、专业教育版、专业工作站版）。补丁点按本机 build 动态定位，不维护版本表，Windows 11 各版本均可适配。
-- 不支持：同一账户多会话、家庭版、Windows 10（锚点未验证，`resolve` 会明确拒绝）、Windows Server（会话策略不同）、ARM64/x86。
+## Capabilities and boundaries
 
-## 支持范围
+- Multi-account concurrency: different local accounts each get an independent remote session.
+- Console preserved: a remote connection no longer kicks the locally signed-in session.
+- Zero disk changes: the SHA-256 of `termsrv.dll` is identical before and after applying.
+- Supported: Windows 11 client x64 (Pro, Enterprise, Education, Pro Education, Pro for Workstations). Patch sites are located at runtime from the local build; there is no version table to maintain.
+- Not supported: multiple sessions for the same account, Home editions, Windows 10 (anchors unverified; `resolve` refuses with `build_not_verified`), Windows Server (different session policy), ARM64/x86.
 
-| 项 | 要求 |
+## Support matrix
+
+| Item | Requirement |
 | --- | --- |
-| 系统 | Windows 11 客户端 x64（专业版、企业版、教育版、专业教育版、专业工作站版；家庭版除外） |
-| 实测 | Windows 11 企业版 26300.9974 / `termsrv.dll` 10.0.26100.9949 |
-| 未纳入 | Windows 10（`resolve` 拒绝并提示 `build_not_verified`）、Windows Server、ARM64/x86 |
-| 权限 | `resolve` 普通用户；`check` 管理员；`apply` SYSTEM |
-| 网络 | `resolve` 可选联网取 PDB；`check` / `apply` 零网络 |
-| 版本适配 | 运行时识别本机 build / 架构 / 版本；按本机 PDB 符号定位，无符号时改用特征扫描，两路都无法确认即拒绝 |
+| OS | Windows 11 client x64 (Pro, Enterprise, Education, Pro Education, Pro for Workstations; Home excluded) |
+| Tested | Windows 11 Enterprise 26300.9974 / `termsrv.dll` 10.0.26100.9949 |
+| Not covered | Windows 10 (`resolve` refuses with `build_not_verified`), Windows Server, ARM64/x86 |
+| Privileges | `resolve`: normal user; `check`: administrator; `apply`: SYSTEM |
+| Network | `resolve` may download a PDB; `check` / `apply` use no network |
+| Version handling | Detects the local build, architecture and edition at runtime; locates patch sites via the local PDB, falls back to feature scanning, refuses when neither can confirm |
 
-## 工作原理
+## How it works
 
-`resolve` 在 `termsrv.dll` 的 `.text` 中定位 4 个策略点：PDB 符号为主，特征扫描为回退，两路结果不一致时拒绝。定位结果会校验补丁点未被重定位覆盖，并连同二进制指纹写入 `plan.json`。
+`resolve` locates four policy sites in the `.text` section of `termsrv.dll`: PDB symbols first, feature scanning as a fallback, and it refuses when the two disagree. The result is checked against relocations and written to `plan.json` together with the binary fingerprint.
 
-`apply` 以 SYSTEM 身份读取计划，逐项核对原始字节，挂起目标进程线程后写入并回读；任何一步失败即逆序回滚。
+`apply` runs as SYSTEM, verifies the original bytes of every item, suspends the target process threads, writes, and reads back. Any failure triggers an in-order rollback of what was already written.
 
-| 门 | 符号 | 作用 |
+| Gate | Symbol | Effect |
 | --- | --- | --- |
-| `single_user` | `CUtils::IsSingleSessionPerUser` | 关闭每用户单会话限制 |
-| `console_policy` | `CSessionArbitrationHelper::IgnoreConsoleSessionPolicyInForce` | 忽略控制台会话策略 |
-| `max_sessions` | `CSLQuery::GetMaxSessions` | 启动期会话上限设为 255 |
-| `def_policy` | `CDefPolicy::Query` 的拒绝分支 | 连接时不再按 `InUse >= MaxAllowed` 拒绝 |
+| `single_user` | `CUtils::IsSingleSessionPerUser` | Disables the one-session-per-user limit |
+| `console_policy` | `CSessionArbitrationHelper::IgnoreConsoleSessionPolicyInForce` | Ignores the console session policy |
+| `max_sessions` | `CSLQuery::GetMaxSessions` | Sets the startup session cap to 255 |
+| `def_policy` | Rejection branch of `CDefPolicy::Query` | Stops rejecting connections on `InUse >= MaxAllowed` |
 
-## 前置条件
+## Prerequisites
 
-在目标机上按顺序确认三件事。缺任何一项，补丁打上了也连不进来。
+Confirm all three items on the target machine. Miss any one and connections still fail even with the patch applied.
 
-### 1. 系统可用
+### 1. System is eligible
 
-先在目标机得到 `rdpmulti.exe`：按「[从源码构建](#从源码构建)」生成 `target\release\rdpmulti.exe`（已有他人构建的同架构二进制也可直接使用）。
+Get `rdpmulti.exe` on the target machine: download the prebuilt package from [Releases](https://github.com/31i45/rdpmulti/releases) (same architecture), or build it as described in "Build from source" (`target\release\rdpmulti.exe`).
 
-管理员 PowerShell 中跑一次体检（此时还没有计划也没关系，主机行会给出结论）：
+Run a health check in an administrator PowerShell (no plan is required yet; the host line already gives a verdict):
 
 ```powershell
-.\target\release\rdpmulti.exe check
+.\rdpmulti.exe check
 ```
 
-`主机` 行出现 `✓ 支持（客户端版 · …）` 才继续；显示 `✗` 时按提示处理（Server / 家庭版 / 非 x64 / 系统版本过低均不支持）。此时还没有计划，退出码为 `2`、`模块` 行提示缺少 plan.json，属于正常现象。
+Continue only when the host line shows a supported client edition. A `✗` means Server / Home / non-x64 / unsupported build. Without a plan the exit code is `2` and the module line reports a missing `plan.json`; that is expected.
 
-### 2. 开启远程桌面
+### 2. Enable Remote Desktop
 
-推荐用图形界面：`设置 → 系统 → 远程桌面 → 打开`。
+Recommended: `Settings → System → Remote Desktop → On`.
 
-等价的 PowerShell（管理员）：
+Equivalent PowerShell (administrator):
 
 ```powershell
 Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections -Value 0 -Type DWord
@@ -74,116 +76,116 @@ Enable-NetFirewallRule -Name RemoteDesktop-UserMode-In-UDP
 Restart-Service TermService -Force
 ```
 
-确认监听（默认端口 3389；若改过端口，从注册表读取后替换）：
+Confirm the listener (default port 3389; if changed, read the port from the registry first):
 
 ```powershell
 (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' PortNumber).PortNumber
 Get-NetTCPConnection -LocalPort 3389 -State Listen
-qwinsta      # 应出现 rdp-tcp … 侦听
+qwinsta      # should list rdp-tcp ... Listen
 ```
 
-### 3. 准备远程账户
+### 3. Prepare a remote account
 
-- 必须**有密码**的本地账户；远程登录不能是空密码。
-- 加入 `Remote Desktop Users` 组（按 SID 操作，避免系统语言差异）：
+- The account must have a **password**; remote logon with an empty password is not allowed.
+- Add it to `Remote Desktop Users` (use the SID so localized group names do not matter):
 
 ```powershell
 $g = Get-LocalGroup -SID 'S-1-5-32-555'
-Add-LocalGroupMember -Group $g -Member '你的账户名'
+Add-LocalGroupMember -Group $g -Member 'YourAccount'
 ```
 
-- 并发要求**不同账户**：同一账户的第二个远程连接仍会顶掉第一个（Windows 会话模型限制）。
-- 可选的自动化：`scripts\prepare-env.ps1` 会一次完成上面第 2、3 步并创建远程桌面账户。账户名交互输入，直接回车使用默认的 `rdp_test`，也可用 `-TestUser 名字` 指定；若输入的是已存在的账户，脚本只把它加入组，清理时不会删除它。`-Remove` 可完整还原（含账户、配置文件、注册表项、防火墙与 RDP 开关）。
+- Concurrency requires **different accounts**: a second remote connection with the same account still kicks the first one (Windows session model).
+- Optional automation: `scripts\prepare-env.ps1` performs steps 2 and 3 and creates a remote account. The account name is entered interactively (press Enter for the default `rdp_test`, or pass `-TestUser Name`); an existing account is only added to the group and is never deleted by cleanup. `-Remove` fully restores the account, profile, registry entry, firewall rules and RDP switch.
 
-## 生命周期脚本一览
+## Lifecycle scripts
 
-| 阶段 | 命令（管理员 PowerShell） |
+| Stage | Command (administrator PowerShell) |
 | --- | --- |
-| 准备环境 / 创建远程账户 | `scripts\prepare-env.ps1`（可加 `-TestUser 名字`） |
-| 部署并立即生效 | `scripts\install.ps1 -RunNow` |
-| 查看当前状态 | `rdpmulti check` |
-| 卸载程序与开机任务 | `scripts\install.ps1 -Uninstall` |
-| 清理测试环境 | `scripts\prepare-env.ps1 -Remove` |
+| Prepare environment / create remote account | `scripts\prepare-env.ps1` (optionally `-TestUser Name`) |
+| Deploy and apply immediately | `scripts\install.ps1 -RunNow` |
+| Show current status | `rdpmulti check` |
+| Uninstall program and boot task | `scripts\install.ps1 -Uninstall` |
+| Clean up the test environment | `scripts\prepare-env.ps1 -Remove` |
 
-所有脚本都会先打印免责声明并要求回车确认；自动化场景可加 `-Yes` 跳过确认。
+Every script prints a disclaimer and waits for Enter; add `-Yes` to skip it in automation.
 
-## 快速开始（三条命令）
+## Quick start (three commands)
 
-在仓库目录或解压后的发布包目录执行。`prepare-env` 与 `install` 需管理员，`resolve` 普通用户即可。
+Run in the repository directory or in the extracted release package. `prepare-env` and `install` require administrator; `resolve` works as a normal user.
 
 ```powershell
-# 1) 准备环境：创建远程账户、开启远程桌面与防火墙（账户名可交互指定）
+# 1) Prepare the environment: create a remote account, enable RDP and firewall rules
 powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1
 
-# 2) 生成计划并部署（源码构建时把 $exe 换成 .\target\release\rdpmulti.exe）
+# 2) Generate the plan and deploy (for a source build, replace $exe with .\target\release\rdpmulti.exe)
 $exe = '.\rdpmulti.exe'
 & $exe resolve --out plan.json
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunNow
 
-# 3) 完成下面的「双端验证」后，清理测试环境
+# 3) After the dual-end verification below, clean up the test environment
 powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1 -Remove
 ```
 
-`resolve` 必须在本机执行：它按本机 `termsrv.dll` 的版本下载对应 PDB、生成 `plan.json`。**同一份 x64 exe 适用于所有受支持的 Windows 11 版本，不需要按系统版本重新编译**；换机器或 Windows 更新后重跑 `resolve` 即可。
+`resolve` must run on the target machine: it downloads the PDB matching the local `termsrv.dll` and writes `plan.json`. **One x64 executable works across all supported Windows 11 builds; there is no per-version rebuild.** Re-run `resolve` after switching machines or installing Windows updates.
 
-`-RunNow` 结束时打印 `check exit=...`：`0` 表示补丁已生效（`4 项已应用`）。若提示二进制已变化或缺少计划，重新执行第 2 步的 `resolve` 再重跑安装。
+With `-RunNow`, the script prints `check exit=...`: `0` means the patch is active (`4 applied`). If it reports a changed binary or a missing plan, re-run `resolve` and install again.
 
-不想立刻应用、只注册任务时，去掉 `-RunNow`，随后手动执行：
+To register the boot task without applying now, drop `-RunNow` and run manually:
 
 ```powershell
 Start-ScheduledTask -TaskName rdpmulti
 & 'C:\Program Files\rdpmulti\rdpmulti.exe' check
 ```
 
-接着做**双端验证**（不要用 localhost）：
+Then do the **dual-end verification** (do not use localhost):
 
 ```powershell
-qwinsta    # 记录当前只有 console 一个「运行中」
+qwinsta    # record that only console is "Active"
 ```
 
-从另一台电脑或手机用远程桌面连接 `本机IP:端口`，登录**另一个**本地账户；连上后在本机再执行：
+From another PC or phone, connect to `machine-ip:port` and sign in with a **different** local account. On the host, run:
 
 ```powershell
-qwinsta    # 应同时出现 console 与你刚连入的 rdp-tcp#N，均为「运行中」
+qwinsta    # console and the new rdp-tcp#N should both be "Active"
 ```
 
-两者同时为「运行中」即代表多账户并发与控制台保留都生效。
+Both sessions being "Active" confirms multi-account concurrency and console preservation.
 
-### 关于开机任务
+### About the boot task
 
-- 任务以 SYSTEM 身份在开机后约 30 秒执行 `apply`，参数显式指定 `C:\Program Files\rdpmulti\plan.json`。
-- TermService 每次启动都会重新加载 `termsrv.dll`，此前的内存补丁随之消失，由该任务补偿。
-- 因此**重启后 30–60 秒内**远程连接可能仍被拒绝，等一下或手动 `Start-ScheduledTask -TaskName rdpmulti`。
-- 任务若失败（例如 Windows 更新后二进制变化），它不会写入任何字节；此时运行 `check` 会显示 `0/4` 或 `二进制已变化`，按「故障排查」处理。
+- The task runs `apply` as SYSTEM about 30 seconds after boot, with an explicit `C:\Program Files\rdpmulti\plan.json`.
+- TermService reloads `termsrv.dll` on every start, which wipes the in-memory patch; the task re-applies it.
+- Therefore remote connections may still be rejected **30–60 seconds after a reboot**; wait, or run `Start-ScheduledTask -TaskName rdpmulti`.
+- If the task fails (for example the binary changed after a Windows update), it writes nothing; `check` then shows `0/4` or a changed-binary message. Follow the troubleshooting table.
 
-## 临时试用（不安装）
+## Temporary trial (no installation)
 
-只想试一次、不注册开机任务时，可用 SYSTEM 方式直接运行：
+To try once without registering a boot task, run it directly as SYSTEM:
 
 ```powershell
-# 需要 Sysinternals PsExec
+# Requires Sysinternals PsExec
 psexec -s -h .\target\release\rdpmulti.exe apply --plan .\plan.json
 ```
 
-`apply` 也可以由任一 SYSTEM 上下文（例如你自己创建的计划任务）调用；它不依赖安装目录。注意这种方式在 TermService 下次启动后失效。
+`apply` can also be called from any SYSTEM context (for example a scheduled task you create); it does not depend on the install directory. This approach stops working when TermService next restarts.
 
-## 命令参考
+## Command reference
 
 ```text
-用法：
+Usage:
   rdpmulti check   [--plan <path>]
   rdpmulti resolve [--out <path>] [--pdb <file>] [--sym-dir <dir>] [--offline]
   rdpmulti apply   [--plan <path>]
 
-退出码：0 可用 / 1 用法错误 / 2 不可用 / 3 写入失败 / 4 校验失败
+Exit codes: 0 usable / 1 usage error / 2 unsupported / 3 write failed / 4 verification failed
 ```
 
-- `check` 需要管理员：它要打开 SYSTEM 进程读取内存。
-- `resolve` 普通用户即可；默认把 `plan.json` 写到当前目录。
-- `check` / `apply` 默认读取 **exe 同目录**的 `plan.json`，可用 `--plan` 覆盖。
-- `resolve --offline` 强制只走特征扫描；`--sym-dir` / `--pdb` 可指定已有的符号目录或 PDB 文件。
+- `check` requires administrator: it opens the SYSTEM process to read memory.
+- `resolve` works as a normal user; it writes `plan.json` to the current directory by default.
+- `check` / `apply` read `plan.json` from the **executable's directory** by default; use `--plan` to override.
+- `resolve --offline` forces feature scanning only; `--sym-dir` / `--pdb` point at an existing symbol directory or PDB file.
 
-`check` 输出示例：
+Sample `check` output (CLI messages are in Chinese):
 
 ```text
   RDP 多会话        Windows 11 企业版 · 26300.9974 · x64
@@ -196,86 +198,86 @@ psexec -s -h .\target\release\rdpmulti.exe apply --plan .\plan.json
   结果  ✓ 可用
 ```
 
-## 安全模型
+## Security model
 
-- `apply` 全程零网络、零文件写入；`plan.json` 以只读方式打开。
-- 写入前核对 SHA-256、映像大小、时间戳与每一项的 `expect` 字节；任一冲突即整次拒绝，不写任何字节。
-- 写入期间挂起目标进程全部线程，使用 `VirtualProtectEx` 临时放开写权限，写完 `FlushInstructionCache` 并逐项回读，最后恢复原保护属性。
-- 写入中途失败会逆序恢复已写内容；最坏结果是「未生效」，而不是系统损坏。
-- 不写文件、不改注册表、不装服务、不加驱动、不持久化任何状态。
-- 安装目录 ACL：SYSTEM / Administrators 完全控制，Users 只读，防止普通用户替换 exe 或计划。
+- `apply` uses no network and writes no files; `plan.json` is opened read-only.
+- Before writing, it verifies SHA-256, image size, timestamp and the `expect` bytes of every item; any mismatch rejects the whole run without writing a byte.
+- While writing, it suspends all target process threads, temporarily opens write access via `VirtualProtectEx`, flushes the instruction cache, reads everything back, and restores the original protection.
+- A mid-way failure restores what was already written; the worst case is "not applied", not a damaged system.
+- No files, no registry, no services, no drivers, no persisted state.
+- Install directory ACL: full control for SYSTEM / Administrators, read-only for Users, so a normal user cannot swap the executable or the plan.
 
-## 日常运维
+## Day-to-day operations
 
-- **系统更新后**：先 `check`。若提示二进制变化或 `0/4`，在本机重新 `resolve --out plan.json`，再跑一次 `install.ps1` 覆盖安装（会重注册任务）。
-- **更换二进制版本**：重新构建后重跑 `install.ps1` 即可覆盖并同步计划。
-- **只想看状态**：管理员执行 `check`，退出码可直接用于脚本判断。
-- **临时恢复默认行为**：`Restart-Service TermService`，无需卸载。
+- **After Windows updates**: run `check` first. If it reports a changed binary or `0/4`, run `resolve --out plan.json` again on the machine, then run `install.ps1` once to re-register.
+- **Switching binaries**: rebuild or replace the executable, then re-run `install.ps1` to install and sync the plan.
+- **Status only**: run `check` as administrator; the exit code is script-friendly.
+- **Temporary restore**: `Restart-Service TermService`, no uninstall needed.
 
-## 故障排查
+## Troubleshooting
 
-| 现象 | 原因与处理 |
+| Symptom | Cause and fix |
 | --- | --- |
-| 远程连接报 `0x704` | 连接时策略拒绝；确认 `check` 为「4 项已应用」且服务之后未重启 |
-| 提示连接数量已达上限 | 同上；通常是 `def_policy` 未应用 |
-| `主机 ✗ 不支持` | 家庭版、非 x64、TermService 被禁用；Server 与 Windows 10 不在支持范围 |
-| `resolve` 报 `build_not_verified` | Windows 10 的补丁锚点尚未验证，当前只支持 Windows 11；可提供 Windows 10 设备协助扩展 |
-| `模块 ✗ 不匹配` / `二进制已变化` | 系统更新换了 `termsrv.dll`；重新 `resolve` 并 `install` |
-| `check` 提示缺少 plan.json | 默认路径为 exe 同目录；用 `--plan` 指定或重新安装 |
-| `check` 需要管理员 | 用「以管理员身份运行」的 PowerShell |
-| `服务 ✗ TermService 未运行` | `apply` 会自动启动它；也可手动 `Start-Service TermService` |
-| `qwinsta` 无 `rdp-tcp 侦听` | RDP 未开启或服务未重启；见「前置条件 2」 |
-| `resolve` 失败且无网络 | 加 `--offline` 走扫描；或把 PDB 放到 `--sym-dir` / 用 `--pdb` 指定 |
-| `resolve` 无法写符号缓存 | 用 `--sym-dir` 指向可写目录（如 `%LOCALAPPDATA%\rdpmulti\sym`） |
-| `apply` 退出码 2 | 非 SYSTEM 身份；用 `psexec -s -h` 或 `Start-ScheduledTask -TaskName rdpmulti` |
-| 开机后短时间连不上 | 任务延迟 30 秒执行；等 30–60 秒或手动启动任务 |
-| PowerShell 5.1 中文乱码 | 脚本已按 UTF-8 显式解码 exe 输出，不依赖控制台代码页；手工捕获时先执行 `[Console]::OutputEncoding=[Text.Encoding]::UTF8` |
-| 手机端无法调出中文输入法 | RDP 不传输输入法候选窗；在远端启用触摸键盘，或外接物理键盘 |
+| Remote connection fails with `0x704` | Policy rejection at connect time; confirm `check` shows `4 applied` and the service has not restarted since |
+| "Connection limit reached" | Same as above; usually `def_policy` is not applied |
+| Host verdict unsupported | Home edition, non-x64, TermService disabled; Server and Windows 10 are out of scope |
+| `resolve` reports `build_not_verified` | Windows 10 anchors are unverified; only Windows 11 is supported today |
+| Module mismatch / changed binary | A Windows update replaced `termsrv.dll`; run `resolve` and `install` again |
+| `check` reports a missing plan.json | Default path is the executable's directory; pass `--plan` or reinstall |
+| `check` requires administrator | Use an elevated PowerShell |
+| TermService not running | `apply` starts it automatically; or `Start-Service TermService` |
+| `qwinsta` shows no rdp-tcp listener | RDP is off or the service was not restarted; see "Prerequisites 2" |
+| `resolve` fails without network | Add `--offline`, or place the PDB in `--sym-dir` / pass `--pdb` |
+| `resolve` cannot write the symbol cache | Point `--sym-dir` at a writable directory (e.g. `%LOCALAPPDATA%\rdpmulti\sym`) |
+| `apply` exits with code 2 | Not running as SYSTEM; use `psexec -s -h` or `Start-ScheduledTask -TaskName rdpmulti` |
+| Cannot connect shortly after boot | The boot task is delayed 30 seconds; wait 30–60 seconds or start the task manually |
+| Garbled Chinese in PowerShell 5.1 | Scripts decode executable output as UTF-8 explicitly; when capturing manually, set `[Console]::OutputEncoding=[Text.Encoding]::UTF8` first |
+| No IME candidate window on a phone | RDP does not forward the input-method popup; enable the touch keyboard on the remote side or use a physical keyboard |
 
-## 卸载与恢复
+## Uninstall and restore
 
 ```powershell
-# 1) 移除程序与开机任务
+# 1) Remove the program and the boot task
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall
 
-# 2) 消除内存补丁（服务进程重建）
+# 2) Drop the in-memory patch (rebuild the service process)
 Restart-Service TermService
 
-# 3) 若曾用准备脚本创建账户：删除账户并还原防火墙与 RDP 开关
+# 3) If you created an account with the prepare script: delete it and restore firewall and RDP switches
 powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1 -Remove
 ```
 
-两步脚本都会先打印免责声明并要求回车确认；自动化场景加 `-Yes`。`-Remove` 会按状态文件记录的账户名清理，只删除由脚本创建的账户，既有账户会保留并在输出中说明。
+Both scripts print a disclaimer and wait for Enter; add `-Yes` for automation. `-Remove` reads the account name from the state file, deletes only accounts created by the script, and reports any pre-existing account it left untouched.
 
-`C:\ProgramData\rdpmulti\sym\termsrv.pdb` 是符号缓存（约 1.8 MB），不需要时可手动删除。
+`C:\ProgramData\rdpmulti\sym\termsrv.pdb` is the symbol cache (about 1.8 MB); delete it manually if you no longer need it.
 
-## 从源码构建
+## Build from source
 
-需要 Rust 1.80 及以上；当前不提供预编译包，请在本机或同架构机器构建：
+Rust 1.80 or newer is required. Prebuilt packages are available on [Releases](https://github.com/31i45/rdpmulti/releases); build only if you prefer to compile yourself.
 
 ```powershell
-cargo build --release     # 产物 target\release\rdpmulti.exe，约 410 KB，无运行时依赖
-cargo test                # 34 项单元测试
+cargo build --release     # target\release\rdpmulti.exe, about 410 KB, no runtime dependencies
+cargo test                # 34 unit tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-仓库结构：
+Repository layout:
 
 ```text
-src/                库与主程序（host / pe / plan / resolve / apply / check ...）
-src/bin/symprobe.rs 开发工具：枚举 PDB 符号
-src/bin/disas.rs    开发工具：反汇编核对补丁点
-scripts/            prepare-env.ps1（环境准备/清理）、install.ps1（安装/卸载）
+src/                 Library and main program (host / pe / plan / resolve / apply / check ...)
+src/bin/symprobe.rs  Dev tool: enumerate PDB symbols
+src/bin/disas.rs     Dev tool: disassemble and verify patch sites
+scripts/             prepare-env.ps1 (environment setup / cleanup), install.ps1 (install / uninstall)
 ```
 
-## 已知限制
+## Known limitations
 
-- 不支持同一账户的多会话（Windows 会话模型限制）。
-- 每次 TermService 启动后补丁需要重新应用；开机任务负责补偿，最多有 30 秒窗口期。
-- 补丁点由**本机二进制与对应符号**动态确定，不依赖硬编码版本表：符号可用时按符号定位，不可用时按特征扫描；两路都无法确认则拒绝执行，不会盲目写入。
-- 手机端 Windows App 无法呈现远端输入法候选窗，需在远端启用触摸键盘或外接物理键盘。
+- No multi-session for the same account (Windows session model).
+- The patch must be re-applied after every TermService start; the boot task compensates, with a window of up to 30 seconds.
+- Patch sites are determined dynamically from the **local binary and its symbols**, not from a hardcoded version table: symbols first, feature scanning as fallback, refusal when neither confirms.
+- The Windows App on phones cannot show the remote IME candidate window; enable the touch keyboard or use a physical keyboard.
 
-## 许可证
+## License
 
-MIT，见 [LICENSE](LICENSE)。
+MIT, see [LICENSE](LICENSE).
