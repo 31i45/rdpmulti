@@ -982,7 +982,10 @@ impl App {
             label: label.into(),
             step: "准备中".into(),
         });
-        self.toast = None;
+        // 刷新状态不应该清掉刚显示的操作结果提示。
+        if !matches!(&job, Job::Refresh) {
+            self.toast = None;
+        }
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_SPIN, 80, None);
         }
@@ -1071,6 +1074,8 @@ fn run_job(job: Job, progress: &dyn Fn(&str)) -> (Result<String, String>, Option
                 Ok("检查完成：补丁已生效。".into())
             } else if !status.capable {
                 Err(status.verdict.clone())
+            } else if status.patch.contains("未就绪") {
+                Ok("远程桌面尚未就绪；点击“一键启用”会自动开启并应用补丁。".into())
             } else {
                 Ok(format!("{}；可点击“一键启用”。", status.patch))
             };
@@ -1101,12 +1106,19 @@ fn build_status() -> Status {
                 Verdict::Capable => "支持".into(),
                 Verdict::Unsupported(m) => m,
             };
-            s.service = if host.service.running {
+            let service = if host.service.running {
                 "运行中"
             } else {
                 "已停止"
-            }
-            .into();
+            };
+            let rdp = if host.rdp_deny.unwrap_or(1) != 0 {
+                "RDP 未开启"
+            } else if host.listener_rdp == Some(true) {
+                "RDP 已就绪"
+            } else {
+                "RDP 已开启，未监听"
+            };
+            s.service = format!("{service} · {rdp}");
 
             let plan_path = install::plan_source_for_gui();
             let plan = Plan::load(&plan_path).ok();
@@ -1127,6 +1139,9 @@ fn build_status() -> Status {
                         }
                         CheckState::NotApplied => s.patch = format!("0/{} 已应用", c.total),
                         CheckState::Partial(n) => s.patch = format!("{n}/{} 已应用", c.total),
+                        CheckState::Unsupported(m) if m.contains("尚未加载") => {
+                            s.patch = "待启用（远程桌面未就绪）".into();
+                        }
                         CheckState::Unsupported(m) => s.patch = m,
                     },
                     Err(e) => s.patch = e.message().to_string(),
@@ -1146,12 +1161,17 @@ fn build_status() -> Status {
 
 fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
     progress("识别当前主机");
-    let host = HostProfile::detect().map_err(|e| e.message().to_string())?;
+    let mut host = HostProfile::detect().map_err(|e| e.message().to_string())?;
     if let Verdict::Unsupported(m) = host.verdict() {
         return Err(m);
     }
 
+    // 先完成计划定位，再做会改系统状态的 RDP/服务准备；避免联网定位失败却已放开 RDP。
     let plan_path = install::plan_source_for_gui();
+    if plan_path == install::staging_plan() {
+        install::prepare_staging_dir()?;
+        let _ = std::fs::remove_file(&plan_path);
+    }
     let valid = Plan::load(&plan_path)
         .ok()
         .is_some_and(|p| p.validate(&host, &host.module.pe).is_ok());
@@ -1168,17 +1188,34 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
         crate::resolve::run_with(&inv, &host).map_err(|e| e.message().to_string())?;
     }
 
+    // 旧脚本先由 prepare-env 开启 RDP 并等 termsrv.dll 加载，再安装并 apply。
+    // 这里把同一前置补齐，否则服务即便“运行中”，模块也可能尚未加载。
+    progress("检查远程桌面环境");
+    let restarted = env::ensure_rdp_ready(&host, progress)?;
+    if restarted {
+        progress("TermService 已重启，重新读取主机状态");
+    }
+    host = HostProfile::detect().map_err(|e| e.message().to_string())?;
+    if let Verdict::Unsupported(m) = host.verdict() {
+        return Err(m);
+    }
+
     progress("部署程序、权限与开机任务");
     let dir = install::install(progress)?;
 
     progress("以 SYSTEM 身份应用内存补丁");
-    task::run_now()?;
+    let before = task::run_now()?;
+    if let Err(e) = task::wait_started(before, Duration::from_secs(10)) {
+        // LastRunTime 只有秒级精度；无法确认启动时继续等待并交给回读结果判定。
+        progress(&format!("{e}，继续等待任务与回读"));
+    }
     task::wait_idle(Duration::from_secs(120))?;
     let code = task::last_result().unwrap_or(-1);
 
     progress("回读校验");
+    let check_host = HostProfile::detect().map_err(|e| e.message().to_string())?;
     let plan = Plan::load(&win::installed_plan()).map_err(|e| e.message().to_string())?;
-    let chk = check::run(&host, Some(&plan), &win::installed_plan())
+    let chk = check::run(&check_host, Some(&plan), &win::installed_plan())
         .map_err(|e| e.message().to_string())?;
     match chk.state {
         CheckState::Applied => Ok(format!(
@@ -1191,6 +1228,9 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
             "计划任务已执行（退出码 {code}），但补丁未生效。请查看详情或重试。"
         )),
         CheckState::Partial(n) => Err(format!("只有 {n}/{} 项生效，请重试。", chk.total)),
+        CheckState::Unsupported(m) if m.contains("尚未加载") => Err(
+            "TermService 仍未加载 termsrv.dll。请重启电脑后重试，或查看详情确认系统策略。".into(),
+        ),
         CheckState::Unsupported(m) => Err(m),
     }
 }

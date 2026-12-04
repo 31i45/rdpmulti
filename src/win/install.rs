@@ -4,15 +4,30 @@ use std::path::{Path, PathBuf};
 
 use super::{install_dir, installed_exe, installed_plan, sys, task, TASK_NAME};
 
+pub fn staging_dir() -> PathBuf {
+    super::program_data().join("staging")
+}
+
+pub fn staging_plan() -> PathBuf {
+    staging_dir().join("plan.json")
+}
+
+/// 只收紧 ProgramData\rdpmulti\staging 的 ACL，避免改动 ProgramData 根目录的继承权限。
+pub fn prepare_staging_dir() -> Result<(), String> {
+    let root = super::program_data();
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建 {} 失败：{e}", root.display()))?;
+    sys::acl_restrict(&root)?;
+    let dir = staging_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    sys::acl_restrict(&dir)
+}
+
 pub fn plan_source_for_gui() -> PathBuf {
-    // 已安装时直接维护安装目录里的 plan；未安装时放在当前 exe 同目录，随后随安装一起复制。
+    // 已安装时直接维护安装目录里的 plan；未安装时先写入受保护的暂存目录，再随安装复制。
     if installed_exe().is_file() {
         installed_plan()
     } else {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("plan.json")))
-            .unwrap_or_else(|| PathBuf::from("plan.json"))
+        staging_plan()
     }
 }
 
@@ -30,33 +45,75 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
     progress("创建安装目录");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
 
+    let had_task = task::exists();
+    let mut copied_exe = false;
+    let mut copied_plan = false;
+
     let target_exe = installed_exe();
+    let exe_existed = target_exe.is_file();
     if current != target_exe {
         progress("复制程序到 Program Files");
-        std::fs::copy(&current, &target_exe)
-            .map_err(|e| format!("复制程序到 {} 失败：{e}", target_exe.display()))?;
+        if let Err(e) = std::fs::copy(&current, &target_exe) {
+            rollback_install(had_task, copied_exe && !exe_existed, copied_plan);
+            return Err(format!("复制程序到 {} 失败：{e}", target_exe.display()));
+        }
+        copied_exe = true;
     }
 
     let target_plan = installed_plan();
+    let plan_existed = target_plan.is_file();
     if source_plan != target_plan {
         progress("复制补丁计划");
-        std::fs::copy(&source_plan, &target_plan)
-            .map_err(|e| format!("复制计划到 {} 失败：{e}", target_plan.display()))?;
+        if let Err(e) = std::fs::copy(&source_plan, &target_plan) {
+            rollback_install(
+                had_task,
+                copied_exe && !exe_existed,
+                copied_plan && !plan_existed,
+            );
+            return Err(format!("复制计划到 {} 失败：{e}", target_plan.display()));
+        }
+        copied_plan = true;
     }
+    let remove_exe = copied_exe && !exe_existed;
+    let remove_plan = copied_plan && !plan_existed;
 
     progress("收紧目录权限");
-    sys::acl_restrict(&dir)?;
+    if let Err(e) = sys::acl_restrict(&dir) {
+        rollback_install(had_task, remove_exe, remove_plan);
+        return Err(e);
+    }
 
     progress("注册 SYSTEM 开机任务");
-    task::register(
+    if let Err(e) = task::register(
         &target_exe.to_string_lossy(),
         &target_plan.to_string_lossy(),
-    )?;
+    ) {
+        rollback_install(had_task, remove_exe, remove_plan);
+        return Err(e);
+    }
 
     if !target_exe.is_file() || !target_plan.is_file() || !task::exists() {
+        rollback_install(had_task, remove_exe, remove_plan);
         return Err("安装后校验失败：程序、计划或开机任务缺失".into());
     }
+    if source_plan == staging_plan() && source_plan != target_plan {
+        let _ = std::fs::remove_file(&source_plan);
+        let _ = std::fs::remove_dir(staging_dir());
+    }
     Ok(dir)
+}
+
+/// 安装中途失败时尽量回到安装前的状态；已有任务时保留旧任务与文件，避免把可用安装删坏。
+fn rollback_install(had_task: bool, copied_exe: bool, copied_plan: bool) {
+    if !had_task {
+        let _ = task::delete();
+    }
+    if copied_plan {
+        let _ = std::fs::remove_file(installed_plan());
+    }
+    if copied_exe {
+        let _ = std::fs::remove_file(installed_exe());
+    }
 }
 
 pub fn uninstall(progress: &dyn Fn(&str)) -> Result<String, String> {

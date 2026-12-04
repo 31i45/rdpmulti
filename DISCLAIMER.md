@@ -20,6 +20,7 @@
 
 「一键启用」/「安装」：
 
+- 若远程桌面未开启，会写入 `fDenyTSConnections=0`、启用 RDP 防火墙规则，并在必要时重启 `TermService`；首次状态会记录到状态文件，供「清理环境」还原
 - 创建目录 `C:\Program Files\rdpmulti` 并写入程序与计划文件
 - 修改该目录的 ACL
 - 注销/注册名为 `rdpmulti` 的计划任务（SYSTEM 身份，开机延迟 30 秒执行）

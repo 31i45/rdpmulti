@@ -727,7 +727,11 @@ pub fn hostname() -> String {
 pub fn acl_restrict(dir: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = std::process::Command::new("icacls")
+    let icacls = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("System32").join("icacls.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from("icacls.exe"));
+    let status = std::process::Command::new(icacls)
         .arg(dir)
         .arg("/inheritance:r")
         .arg("/grant:r")

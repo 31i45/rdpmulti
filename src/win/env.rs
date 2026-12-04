@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::host::HostProfile;
+
 use super::{program_data, sys};
 
 pub const ACCOUNT_DESC: &str = "RDP 多开验证账户";
@@ -64,7 +66,13 @@ fn save_state(state: &PrepareState) -> Result<(), String> {
     }
     let text =
         serde_json::to_string_pretty(state).map_err(|e| format!("状态文件序列化失败：{e}"))?;
-    std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换 {} 失败：{e}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn validate_account_name(name: &str) -> Result<(), &'static str> {
@@ -106,21 +114,169 @@ pub fn state_summary() -> Option<String> {
     Some(format!("{account} · {created}"))
 }
 
+fn ensure_data_dir() -> Result<(), String> {
+    let dir = program_data();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    sys::acl_restrict(&dir)
+}
+
+fn service_pid() -> Option<u32> {
+    sys::service_status("TermService").and_then(|(state, pid)| {
+        if state == windows::Win32::System::Services::SERVICE_RUNNING.0 && pid != 0 {
+            Some(pid)
+        } else {
+            None
+        }
+    })
+}
+
+fn module_loaded() -> bool {
+    service_pid().is_some_and(|pid| crate::proc::loaded_module(pid, "termsrv.dll").is_ok())
+}
+
+fn rdp_ready(host: &HostProfile) -> bool {
+    host.rdp_deny.unwrap_or(1) == 0
+        && host.listener_rdp == Some(true)
+        && host.service.running
+        && host
+            .service
+            .pid
+            .is_some_and(|pid| crate::proc::loaded_module(pid, "termsrv.dll").is_ok())
+}
+
+/// 补齐首次状态记录；返回是否有变化。已有记录不会被覆盖。
+fn snapshot_state(state: &mut PrepareState) -> bool {
+    let mut dirty = false;
+    if state.deny_ts.is_none() {
+        // 键不存在时系统默认拒绝远程桌面；按 1 记录，清理时才能精确还原。
+        state.deny_ts = Some(sys::read_deny_ts().unwrap_or(1));
+        dirty = true;
+    }
+    for rule in RDP_RULES {
+        if !state.firewall.contains_key(rule) {
+            state
+                .firewall
+                .insert(rule.to_string(), sys::firewall_rule_enabled(rule));
+            dirty = true;
+        }
+    }
+    dirty
+}
+
+fn rdp_paths_ready(port: u16) -> bool {
+    sys::is_port_listening(port) && module_loaded()
+}
+
+/// 开启 RDP 开关、放通防火墙，并确保 TermService 已加载 termsrv.dll。
+/// 已经就绪时不会重启服务，避免无谓地清掉现有内存补丁。
+fn apply_rdp_state(progress: &dyn Fn(&str)) -> Result<bool, String> {
+    progress("开启远程桌面");
+    sys::write_deny_ts(0)?;
+
+    progress("放通远程桌面防火墙规则");
+    for rule in RDP_RULES {
+        if let Err(e) = sys::set_firewall_rule(rule, true) {
+            if rule.ends_with("In-TCP") {
+                return Err(format!(
+                    "放通 {rule} 失败：{e}\n请检查 Windows 防火墙策略后重试。"
+                ));
+            }
+            progress(&format!("提示：{e}（UDP 规则不影响 TCP 连接）"));
+        }
+    }
+
+    let port = sys::read_rdp_port();
+    if rdp_paths_ready(port) {
+        return Ok(false);
+    }
+
+    let mut restarted = false;
+    if sys::service_running("TermService") {
+        progress("重启 TermService 使远程桌面设置生效");
+        sys::restart_service("TermService")?;
+        restarted = true;
+    } else {
+        progress("启动 TermService");
+        sys::start_service("TermService")?;
+    }
+
+    if !sys::wait_until(Duration::from_secs(60), || rdp_paths_ready(port)) {
+        let service = if sys::service_running("TermService") {
+            "运行中"
+        } else {
+            "未运行"
+        };
+        let listener = if sys::is_port_listening(port) {
+            "已监听"
+        } else {
+            "未监听"
+        };
+        let loaded = if module_loaded() {
+            "已加载"
+        } else {
+            "未加载"
+        };
+        return Err(format!(
+            "远程桌面在 60 秒内仍未就绪（服务{service}，端口 {port} {listener}，termsrv.dll {loaded}）。\n请检查系统策略、RDP 端口或防火墙后重试。"
+        ));
+    }
+    Ok(restarted)
+}
+
+/// 一键启用的前置：确保 RDP 开关、防火墙、监听与 termsrv.dll 都已就绪。
+pub fn ensure_rdp_ready(host: &HostProfile, progress: &dyn Fn(&str)) -> Result<bool, String> {
+    if rdp_ready(host) {
+        return Ok(false);
+    }
+
+    ensure_data_dir()?;
+    let mut state = load_state()?.unwrap_or_default();
+    let dirty = snapshot_state(&mut state);
+    if dirty || !state_path().exists() {
+        save_state(&state)?;
+    }
+    apply_rdp_state(progress)
+}
+
 pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<PrepReport, String> {
     validate_account_name(name).map_err(str::to_string)?;
-    let mut state = load_state()?;
+    ensure_data_dir()?;
+    let state = load_state()?;
     let prev_created = state.as_ref().and_then(|s| s.created_user);
     let prev_user = state.as_ref().and_then(|s| s.test_user.clone());
 
-    let existed = sys::user_exists(name);
-    let mut created_now = false;
-    if !existed {
-        if password.is_empty() {
-            return Err("新账户需要设置密码".into());
+    if let Some(old) = prev_user.as_deref() {
+        if old != name && prev_created == Some(true) && sys::user_exists(old) {
+            return Err(format!(
+                "状态文件记录了由本工具创建的账户 {old}。请先点击“清理环境”，再准备新账户，避免账户残留。"
+            ));
         }
+    }
+
+    let existed = sys::user_exists(name);
+    let is_ours = existed && sys::user_comment(name).as_deref() == Some(ACCOUNT_DESC);
+    let same_as_recorded = prev_created == Some(true) && prev_user.as_deref() == Some(name);
+    let created = !existed || is_ours || same_as_recorded;
+    if !existed && password.is_empty() {
+        return Err("新账户需要设置密码".into());
+    }
+
+    // 先落盘首次状态，再创建账户：即使创建或后续步骤失败，清理仍能还原开关并删除残留。
+    let mut st = state.unwrap_or_default();
+    snapshot_state(&mut st);
+    st.test_user = Some(name.to_string());
+    // 新建账户在创建成功前先按“非本工具创建”落盘，避免创建失败后误删用户后来手工建的同名账户。
+    st.created_user = Some(if existed { created } else { false });
+    save_state(&st)?;
+
+    if !existed {
         progress("创建本地账户");
         sys::create_user(name, password, ACCOUNT_DESC)?;
-        created_now = true;
+        st.created_user = Some(true);
+        if let Err(e) = save_state(&st) {
+            let _ = sys::delete_user(name);
+            return Err(format!("记录账户状态失败，已撤销刚创建的账户：{e}"));
+        }
     }
 
     progress("加入 Remote Desktop Users");
@@ -132,54 +288,8 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
         ));
     }
 
-    let is_ours = sys::user_comment(name).as_deref() == Some(ACCOUNT_DESC);
-    let same_as_recorded = prev_created == Some(true) && prev_user.as_deref() == Some(name);
-    let created = created_now || is_ours || same_as_recorded;
-
-    if state.is_none() {
-        let mut firewall = BTreeMap::new();
-        for rule in RDP_RULES {
-            firewall.insert(rule.to_string(), sys::firewall_rule_enabled(rule));
-        }
-        state = Some(PrepareState {
-            deny_ts: sys::read_deny_ts(),
-            firewall,
-            ..Default::default()
-        });
-    }
-    let mut state = state.unwrap();
-    state.test_user = Some(name.to_string());
-    state.created_user = Some(created);
-    save_state(&state)?;
-
-    progress("启用远程桌面");
-    sys::write_deny_ts(0)?;
-
-    progress("放通防火墙规则");
-    for rule in RDP_RULES {
-        if let Err(e) = sys::set_firewall_rule(rule, true) {
-            // 某些系统缺少 UDP 规则不影响 TCP 连接；记录在结果里，不中断。
-            progress(&format!("提示：{e}"));
-        }
-    }
-
+    let service_restarted = apply_rdp_state(progress)?;
     let port = sys::read_rdp_port();
-    let mut service_restarted = false;
-    if !sys::is_port_listening(port) {
-        if sys::service_running("TermService") {
-            progress("重启 TermService 使远程桌面设置生效");
-            sys::restart_service("TermService")?;
-            service_restarted = true;
-        } else {
-            progress("启动 TermService");
-            sys::start_service("TermService")?;
-        }
-        if !sys::wait_until(Duration::from_secs(60), || sys::is_port_listening(port)) {
-            return Err(format!(
-                "RDP 端口 {port} 未进入监听状态，请检查 TermService 与防火墙。"
-            ));
-        }
-    }
 
     let mut targets: Vec<String> = sys::local_ipv4_addresses()
         .into_iter()
@@ -209,6 +319,7 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
     let created = state.created_user.unwrap_or(false)
         || sys::user_comment(&name).as_deref() == Some(ACCOUNT_DESC);
 
+    let mut errors = Vec::new();
     let mut leftovers = Vec::new();
     if created {
         progress("注销该账户的所有会话");
@@ -229,11 +340,15 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         }
 
         progress("删除本地账户");
-        sys::delete_user(&name)?;
+        if let Err(e) = sys::delete_user(&name) {
+            errors.push(format!("删除账户 {name} 失败：{e}"));
+        }
 
         let profile = sys::profile_dir(&name);
         if profile.exists() {
-            let _ = std::fs::remove_dir_all(&profile);
+            if let Err(e) = std::fs::remove_dir_all(&profile) {
+                errors.push(format!("删除配置目录 {} 失败：{e}", profile.display()));
+            }
         }
         if let Some(sid) = &sid {
             let _ = sys::reg_delete_tree(
@@ -245,23 +360,34 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         progress("该账户不是本工具创建的，保留账户本身");
     }
 
-    if let Some(deny) = state.deny_ts {
-        for (rule, original) in &state.firewall {
-            if let Some(original) = original {
-                let _ = sys::set_firewall_rule(rule, *original);
+    // 无论账户删除是否成功，都必须还原开关，避免 RDP 被永久放开。
+    for (rule, original) in &state.firewall {
+        if let Some(original) = original {
+            if let Err(e) = sys::set_firewall_rule(rule, *original) {
+                errors.push(format!("还原防火墙 {rule} 失败：{e}"));
             }
         }
-        sys::write_deny_ts(deny)?;
-        progress(&format!("fDenyTSConnections 还原为 {deny}"));
     }
-    let _ = std::fs::remove_file(state_path());
-
-    if state.deny_ts.unwrap_or(0) != 0 {
-        if sys::service_running("TermService") {
-            let _ = sys::stop_service("TermService");
+    if let Some(deny) = state.deny_ts {
+        if let Err(e) = sys::write_deny_ts(deny) {
+            errors.push(format!("还原 fDenyTSConnections 失败：{e}"));
+        } else {
+            progress(&format!("fDenyTSConnections 还原为 {deny}"));
         }
-    } else if !sys::service_running("TermService") {
-        let _ = sys::start_service("TermService");
+    }
+
+    match state.deny_ts {
+        Some(n) if n != 0 && sys::service_running("TermService") => {
+            if let Err(e) = sys::stop_service("TermService") {
+                errors.push(format!("停止 TermService 失败：{e}"));
+            }
+        }
+        Some(0) if !sys::service_running("TermService") => {
+            if let Err(e) = sys::start_service("TermService") {
+                errors.push(format!("启动 TermService 失败：{e}"));
+            }
+        }
+        _ => {}
     }
 
     if created {
@@ -281,6 +407,22 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         }
     }
 
+    if !errors.is_empty() {
+        return Err(format!(
+            "清理未完全完成：{}\n状态文件已保留，修复后可再次点击“清理环境”。",
+            errors.join("；")
+        ));
+    }
+
+    let keep_state = !leftovers.is_empty();
+    if !keep_state {
+        if let Err(e) = std::fs::remove_file(state_path()) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("删除状态文件失败：{e}"));
+            }
+        }
+    }
+
     let mut out = String::new();
     if created {
         if leftovers.is_empty() {
@@ -288,10 +430,15 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
                 "清理完成：账户 {name}、配置文件、ProfileList 项、组成员关系与会话均已清除。"
             ));
         } else {
-            out.push_str(&format!("清理完成，但仍有残留：{}", leftovers.join("、")));
+            out.push_str(&format!(
+                "清理完成，但仍有残留：{}。状态文件已保留，可再次清理。",
+                leftovers.join("、")
+            ));
         }
-    } else {
+    } else if state.test_user.is_some() {
         out.push_str("清理完成：系统开关已还原；该账户按约定保留。");
+    } else {
+        out.push_str("清理完成：一键启用时开启的远程桌面开关与防火墙规则已还原。");
     }
     out.push_str("\n系统事件日志（登录/注销审计记录）无法也不应删除。");
     Ok(out)

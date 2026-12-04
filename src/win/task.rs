@@ -137,15 +137,37 @@ fn get() -> Result<IRegisteredTask, String> {
     }
 }
 
-pub fn run_now() -> Result<(), String> {
+/// 立即运行任务，返回运行前的 LastRunTime，供 wait_started 判断任务确实已启动。
+pub fn run_now() -> Result<f64, String> {
     let task = get()?;
+    let before = unsafe { task.LastRunTime().unwrap_or(0.0) };
     unsafe {
         match task.Run(&VARIANT::default()) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(before),
             // 任务已在运行：直接等待即可
-            Err(e) if matches!(e.code().0 as u32, 0x8004_1309 | 0x8004_1300) => Ok(()),
+            Err(e) if matches!(e.code().0 as u32, 0x8004_1309 | 0x8004_1300) => Ok(before),
             Err(e) => Err(format!("启动计划任务失败（0x{:08X}）", e.code().0)),
         }
+    }
+}
+
+/// 等待任务真正进入运行状态，避免 Run 返回后立刻读取到上一次的结果。
+pub fn wait_started(before: f64, timeout: std::time::Duration) -> Result<(), String> {
+    let task = get()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let state = unsafe {
+            task.State()
+                .map_err(|e| format!("查询计划任务状态失败（0x{:08X}）", e.code().0))?
+        };
+        let last = unsafe { task.LastRunTime().ok() };
+        if state == TASK_STATE_RUNNING || last.is_some_and(|t| t > before) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("计划任务未能在 10 秒内启动".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 

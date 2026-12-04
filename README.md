@@ -101,10 +101,13 @@ If TermService was restarted, the previous in-memory patch is gone; click "One-c
 Click "One-click enable". The program will:
 
 1. Identify the host and confirm it is supported.
-2. If the plan is missing or does not match the current `termsrv.dll`, locate the patch sites (contacting Microsoft's symbol server if needed).
-3. Deploy to `C:\Program Files\rdpmulti`, tighten the ACL and register the SYSTEM boot task.
-4. Trigger the task immediately to apply the in-memory patch as SYSTEM.
-5. Read back and verify; the status becomes "Enabled".
+2. Check the Remote Desktop environment: if RDP is off, the port is not listening, or `termsrv.dll` is not loaded, it enables RDP, opens the firewall rules, restarts TermService if necessary and waits for the module. The original switches are recorded and can be restored with "Clean up environment".
+3. If the plan is missing or does not match the current `termsrv.dll`, locate the patch sites (contacting Microsoft's symbol server if needed).
+4. Deploy to `C:\Program Files\rdpmulti`, tighten the ACL and register the SYSTEM boot task.
+5. Trigger the task immediately to apply the in-memory patch as SYSTEM.
+6. Read back and verify; the status becomes "Enabled".
+
+> This step does not create an account. Use "Prepare remote account" when you need a test account.
 
 ### 5. Verify from both ends
 

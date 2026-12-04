@@ -334,7 +334,7 @@ impl Renderer {
                 app.theme.muted,
             );
             let value_rt = Rt::new(row.x + 100.0, row.y, row.w - 100.0, row.h);
-            let color = if *key == "补丁" && app.status.patch_ok {
+            let color = if *key == "多会话补丁" && app.status.patch_ok {
                 app.theme.success
             } else {
                 app.theme.text
@@ -482,7 +482,7 @@ impl Renderer {
             )
         } else {
             format!(
-                "v{} · 补丁只修改运行中内存，不改文件与注册表",
+                "v{} · 安装会写入 Program Files 与开机任务；补丁只修改运行中内存",
                 env!("CARGO_PKG_VERSION")
             )
         };
