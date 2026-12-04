@@ -17,7 +17,7 @@
 - 一键启用：自动完成定位、部署、以 SYSTEM 身份应用补丁和回读校验。
 - 远程账户：创建带密码的专用账户、加入 Remote Desktop Users、开启 RDP 与防火墙；用完可一键清理并还原改动。
 - 操作日志与详情：每一步都有记录，失败时给出可读原因。
-- 原生 Win11 视觉：标准窗口、DWM 圆角与深浅色适配，Direct2D/DirectWrite 自绘，无 WebView、无运行时依赖。
+- 原生 Win11 视觉：标准窗口、DWM 圆角与深浅色适配，Direct2D/DirectWrite 自绘，无 WebView、无外部运行库依赖。
 
 > 程序暂未签名，首次运行可能出现 SmartScreen「未知发布者」提示。这是未签名程序的正常现象；请只从本项目 Releases 下载，并核对发布页的 SHA-256。
 
@@ -25,7 +25,7 @@
 
 - 项目本身开源，所有行为都可以在源码中核对。
 - **没有自动更新，没有遥测，没有后台联网**。
-- 只有「一键启用」在缺少有效计划时才访问微软符号服务器 `msdl.microsoft.com`，用于下载与当前系统 `termsrv.dll` 匹配的 PDB；其余操作零网络。
+- 只有「一键启用」或 CLI `resolve` 在缺少有效计划时才访问微软符号服务器 `msdl.microsoft.com`，用于下载与当前系统 `termsrv.dll` 匹配的 PDB；检查与应用零网络。
 - GUI 不调用、不生成、不替换任何 PowerShell 脚本，不存在“脚本被悄悄换掉”的环节。
 
 ## 使用前须知
@@ -51,7 +51,7 @@
 | 实测 | Windows 11 企业版 26300.9974 / `termsrv.dll` 10.0.26100.9949 |
 | 未纳入 | Windows 10（明确拒绝并提示不在支持范围）、Windows Server、ARM64/x86 |
 | 权限 | GUI 以管理员运行；`apply` 由 SYSTEM 开机任务执行 |
-| 网络 | 仅「一键启用」在需要时访问微软符号服务器；检查与应用零网络 |
+| 网络 | 仅「一键启用」或 `resolve` 在缺少有效计划时访问微软符号服务器；检查与应用零网络 |
 | 版本适配 | 运行时识别本机 build / 架构 / 版本；按本机 PDB 符号定位，无符号时改用特征扫描，两路都无法确认即拒绝 |
 
 ## 工作原理
@@ -123,7 +123,7 @@ qwinsta
 
 - 测试完成后，点「清理环境」：注销测试账户会话、删除其配置文件与账户、移除本工具加入的 Remote Desktop Users 成员关系、删除自建防火墙规则并还原 RDP 开关，最后删除状态文件。只删除由本程序创建、且账户注释仍属于本工具的账户；既有账户会保留并保留其配置。
 - 如果当前通过远程桌面运行，清理会还原开关但不主动停止 TermService，避免切断你自己的会话。
-- 不再使用时，先「清理环境」再点「卸载」：如果检测到尚未还原的记录，卸载会被阻止并提示先清理。卸载删除 SYSTEM 开机任务、程序与计划文件；安装目录内如还有你放入的其它文件，会保留目录。
+- 不再使用时，先「清理环境」再点「卸载」：如果检测到尚未还原的记录，卸载会被阻止并提示先清理。卸载会删除 SYSTEM 开机任务、程序与计划文件，以及 `%ProgramData%\rdpmulti` 下的缓存与暂存数据；安装目录内如还有你放入的其它文件，会保留目录。
 - 审计日志（Windows 安全日志）不会被删除，这是系统行为，程序不会尝试篡改。
 
 ### 关于开机任务
@@ -206,20 +206,20 @@ GUI 已覆盖全部生命周期；命令行仅供高级用户、自动化或故�
 ## 卸载与恢复
 
 1. 点「清理环境」（如果创建过测试账户），还原账户、配置文件、RDP 开关与防火墙规则。
-2. 点「卸载」，删除 SYSTEM 开机任务、安装目录中的 `rdpmulti.exe` 与 `plan.json`（其它文件保留）。
+2. 点「卸载」，删除 SYSTEM 开机任务、安装目录中的 `rdpmulti.exe` 与 `plan.json`，以及 `%ProgramData%\rdpmulti` 下的符号缓存、暂存计划与上次应用错误。
 3. 如需立即消除内存补丁，执行 `Restart-Service TermService`。
 
-卸载只删除本程序的 exe、plan 与开机任务；安装目录内的其它文件会保留，目录非空时不会强制删除。你在程序之外做的手工改动不会被覆盖。
+卸载只删除本程序的 exe、plan、任务、缓存与暂存数据；安装目录内的其它文件会保留，目录非空时不会强制删除。你在程序之外做的手工改动不会被覆盖。
 
-`C:\ProgramData\rdpmulti\sym\termsrv.pdb` 是符号缓存（约 1.8 MB），不需要时可手动删除。
+「一键启用」或 `resolve` 下载的 `%ProgramData%\rdpmulti\sym\termsrv.pdb`（约 1.8 MB）属于缓存，卸载时会一并清理；也可以随时手动删除。
 
 ## 从源码构建
 
-需要 Rust 1.80 及以上。也可以直接使用 [Releases](https://github.com/31i45/rdpmulti/releases) 中的预编译包，无需自行构建。
+需要 Rust 1.82 及以上。也可以直接使用 [Releases](https://github.com/31i45/rdpmulti/releases) 中的预编译包，无需自行构建。
 
 ```powershell
-cargo build --release     # 产物 target\release\rdpmulti.exe，单文件，无运行时依赖
-cargo test                # 42 项单元测试
+cargo build --release     # 产物 target\release\rdpmulti.exe，单文件，静态 CRT，无外部运行库依赖
+cargo test                # 47 项单元测试
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```

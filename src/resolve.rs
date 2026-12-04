@@ -79,8 +79,7 @@ const GATES: &[Gate] = &[
 ];
 
 pub fn default_sym_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
-    PathBuf::from(base).join("rdpmulti").join("sym")
+    crate::win::data_dir().join("sym")
 }
 
 pub fn run_with(inv: &Invocation, host: &HostProfile) -> AppResult<()> {
@@ -114,6 +113,13 @@ pub fn run_with(inv: &Invocation, host: &HostProfile) -> AppResult<()> {
         None => {
             let sym_dir = inv.sym_dir.clone().unwrap_or_else(default_sym_dir);
             if inv.sym_dir.is_none() {
+                // 默认缓存位于 ProgramData：先清理不可信根目录，再收紧，避免沿用预置 PDB。
+                if let Err(e) = crate::win::env::ensure_data_dir() {
+                    if crate::proc::is_elevated() {
+                        return Err(AppError::Unsupported(e));
+                    }
+                    notes.push(format!("符号缓存父目录未能收紧 ACL（当前非管理员）：{e}"));
+                }
                 std::fs::create_dir_all(&sym_dir).map_err(|e| {
                     AppError::Unsupported(format!(
                         "创建符号缓存目录 {} 失败：{e}",
@@ -129,7 +135,8 @@ pub fn run_with(inv: &Invocation, host: &HostProfile) -> AppResult<()> {
                     ));
                 }
             }
-            match sym::ensure_pdb(host, &sym_dir, inv.offline) {
+            let force_fresh = inv.sym_dir.is_none() && !inv.offline && crate::proc::is_elevated();
+            match sym::ensure_pdb(host, &sym_dir, inv.offline, force_fresh) {
                 Ok(dir) => match sym::load(host, &dir) {
                     Ok(s) => Some(s),
                     Err(e) => {

@@ -14,10 +14,14 @@ pub fn staging_plan() -> PathBuf {
 
 /// 只收紧 ProgramData\rdpmulti 与 staging 的 ACL，绝不动 ProgramData 根目录。
 pub fn prepare_staging_dir() -> Result<(), String> {
-    let root = super::data_dir();
-    std::fs::create_dir_all(&root).map_err(|e| format!("创建 {} 失败：{e}", root.display()))?;
-    sys::acl_restrict(&root)?;
+    // 复用数据目录的属主检查与清理：避免预置的根目录被 ACL 递归“洗白”。
+    super::env::ensure_data_dir()?;
     let dir = staging_dir();
+    // 暂存目录是一次性的：上一次或他人留下的 plan 一律不作为信任输入。
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("清空暂存目录 {} 失败：{e}", dir.display()))?;
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
     sys::acl_restrict(&dir)
 }
@@ -44,42 +48,38 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let dir = install_dir();
     progress("创建安装目录");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    // 先拒绝重解析点并收紧 ACL，再备份/复制；否则旧目录的宽松 ACL 可让备份或临时文件被链接劫持。
+    sys::acl_restrict(&dir)?;
 
     let had_task = task::exists()?;
-    let mut copied_exe = false;
-    let mut copied_plan = false;
-
     let target_exe = installed_exe();
-    let exe_existed = target_exe.is_file();
+    let target_plan = installed_plan();
+    // 升级前先备份旧 exe/plan；任一步失败都恢复成一组互相匹配的旧文件。
+    let exe_backup = backup_file(&target_exe)?;
+    let plan_backup = backup_file(&target_plan)?;
+    let rollback = |exe_backup: Option<&Path>, plan_backup: Option<&Path>| {
+        rollback_install(had_task, &target_exe, &target_plan, exe_backup, plan_backup);
+    };
+
     if !same_path(&current, &target_exe) {
         progress("复制程序到 Program Files");
-        if let Err(e) = std::fs::copy(&current, &target_exe) {
-            rollback_install(had_task, copied_exe && !exe_existed, copied_plan);
+        if let Err(e) = copy_replace(&current, &target_exe) {
+            rollback(exe_backup.as_deref(), plan_backup.as_deref());
             return Err(format!("复制程序到 {} 失败：{e}", target_exe.display()));
         }
-        copied_exe = true;
     }
 
-    let target_plan = installed_plan();
-    let plan_existed = target_plan.is_file();
     if !same_path(&source_plan, &target_plan) {
         progress("复制补丁计划");
-        if let Err(e) = std::fs::copy(&source_plan, &target_plan) {
-            rollback_install(
-                had_task,
-                copied_exe && !exe_existed,
-                copied_plan && !plan_existed,
-            );
+        if let Err(e) = copy_replace(&source_plan, &target_plan) {
+            rollback(exe_backup.as_deref(), plan_backup.as_deref());
             return Err(format!("复制计划到 {} 失败：{e}", target_plan.display()));
         }
-        copied_plan = true;
     }
-    let remove_exe = copied_exe && !exe_existed;
-    let remove_plan = copied_plan && !plan_existed;
 
     progress("收紧目录权限");
     if let Err(e) = sys::acl_restrict(&dir) {
-        rollback_install(had_task, remove_exe, remove_plan);
+        rollback(exe_backup.as_deref(), plan_backup.as_deref());
         return Err(e);
     }
 
@@ -88,13 +88,23 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
         &target_exe.to_string_lossy(),
         &target_plan.to_string_lossy(),
     ) {
-        rollback_install(had_task, remove_exe, remove_plan);
+        rollback(exe_backup.as_deref(), plan_backup.as_deref());
         return Err(e);
     }
 
-    if !target_exe.is_file() || !target_plan.is_file() || !task::exists()? {
-        rollback_install(had_task, remove_exe, remove_plan);
+    let task_ok = match task::exists() {
+        Ok(v) => v,
+        Err(e) => {
+            rollback(exe_backup.as_deref(), plan_backup.as_deref());
+            return Err(e);
+        }
+    };
+    if !target_exe.is_file() || !target_plan.is_file() || !task_ok {
+        rollback(exe_backup.as_deref(), plan_backup.as_deref());
         return Err("安装后校验失败：程序、计划或开机任务缺失".into());
+    }
+    for backup in [&exe_backup, &plan_backup].into_iter().flatten() {
+        let _ = std::fs::remove_file(backup);
     }
     if same_path(&source_plan, &staging_plan()) && !same_path(&source_plan, &target_plan) {
         let _ = std::fs::remove_file(&source_plan);
@@ -103,20 +113,59 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// 安装中途失败时尽量回到安装前的状态；已有任务时保留旧任务与文件，避免把可用安装删坏。
-fn rollback_install(had_task: bool, copied_exe: bool, copied_plan: bool) {
+/// 先写临时文件再原子替换，避免升级途中失败把已安装文件截断。
+fn copy_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let tmp = dst.with_extension("rdpmulti-new");
+    if let Err(e) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn backup_file(target: &Path) -> Result<Option<PathBuf>, String> {
+    if !target.is_file() {
+        return Ok(None);
+    }
+    let backup = target.with_extension("rdpmulti-bak");
+    let _ = std::fs::remove_file(&backup);
+    if let Err(e) = std::fs::copy(target, &backup) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(format!("备份 {} 失败：{e}", target.display()));
+    }
+    Ok(Some(backup))
+}
+
+/// 安装中途失败时恢复到安装前的一组匹配文件；没有旧文件则删除新文件。
+fn rollback_install(
+    had_task: bool,
+    target_exe: &Path,
+    target_plan: &Path,
+    exe_backup: Option<&Path>,
+    plan_backup: Option<&Path>,
+) {
     if !had_task {
         let _ = task::delete();
     }
-    if copied_plan {
-        let _ = std::fs::remove_file(installed_plan());
-    }
-    if copied_exe {
-        let _ = std::fs::remove_file(installed_exe());
+    for (backup, target) in [(exe_backup, target_exe), (plan_backup, target_plan)] {
+        match backup {
+            Some(backup) => {
+                let _ = std::fs::copy(backup, target);
+            }
+            None => {
+                let _ = std::fs::remove_file(target);
+            }
+        }
     }
 }
 
 pub fn uninstall(progress: &dyn Fn(&str)) -> Result<String, String> {
+    // 先清理不可信根目录/子项；属主不可信的旧状态不应阻塞卸载，也不应参与还原决策。
+    super::env::ensure_data_dir()?;
     if super::env::load_state()?.is_some() {
         return Err("检测到尚未还原的 RDP/防火墙/账户记录，请先执行「清理环境」再卸载。".into());
     }
@@ -125,40 +174,72 @@ pub fn uninstall(progress: &dyn Fn(&str)) -> Result<String, String> {
     task::delete()?;
 
     let dir = install_dir();
-    if !dir.exists() {
-        return Ok("已删除开机任务；安装目录本来就不存在。".into());
-    }
-
-    progress("删除安装文件");
-    let current = std::env::current_exe().unwrap_or_default();
-    let running_inside = current
-        .parent()
-        .is_some_and(|parent| same_path(parent, &dir));
-    let exe = installed_exe();
-    let plan = installed_plan();
-    if running_inside {
-        // 正在运行的程序文件无法删除：只清掉本程序自己的计划文件，再把自身登记为重启后删除。
-        if plan.exists() {
-            std::fs::remove_file(&plan)
-                .map_err(|e| format!("删除 {} 失败：{e}", plan.display()))?;
-        }
-        schedule_delete_on_reboot(&current)?;
-        Ok("已删除开机任务与计划；当前正在运行的程序文件将在下次重启时自动删除，目录内其它文件已保留。".into())
+    let mut message = if !dir.exists() {
+        "已删除开机任务；安装目录本来就不存在".to_string()
     } else {
-        for path in [&exe, &plan] {
-            if path.exists() {
-                std::fs::remove_file(path)
-                    .map_err(|e| format!("删除 {} 失败：{e}", path.display()))?;
+        progress("删除安装文件");
+        let current = std::env::current_exe().unwrap_or_default();
+        let running_inside = current
+            .parent()
+            .is_some_and(|parent| same_path(parent, &dir));
+        let exe = installed_exe();
+        let plan = installed_plan();
+        // 升级中断可能留下临时文件；它们会阻止空目录删除。
+        for stale in [
+            exe.with_extension("rdpmulti-new"),
+            plan.with_extension("rdpmulti-new"),
+            exe.with_extension("rdpmulti-bak"),
+            plan.with_extension("rdpmulti-bak"),
+        ] {
+            if stale.exists() {
+                let _ = std::fs::remove_file(stale);
             }
         }
-        match std::fs::remove_dir(&dir) {
-            Ok(()) => Ok("已删除开机任务、安装文件与空目录。".into()),
-            Err(e) if e.raw_os_error() == Some(145) => {
-                Ok("已删除开机任务、程序与计划；安装目录内还有其它文件，已保留。".into())
+        if running_inside {
+            // 正在运行的程序文件无法删除：清掉计划文件，登记 exe 与目录在重启后删除。
+            if plan.exists() {
+                std::fs::remove_file(&plan)
+                    .map_err(|e| format!("删除 {} 失败：{e}", plan.display()))?;
             }
-            Err(e) => Err(format!("删除 {} 失败：{e}", dir.display())),
+            schedule_delete_on_reboot(&current)?;
+            let _ = schedule_delete_on_reboot(&dir);
+            "已删除开机任务与计划；当前正在运行的程序文件将在下次重启时自动删除".to_string()
+        } else {
+            for path in [&exe, &plan] {
+                if path.exists() {
+                    std::fs::remove_file(path)
+                        .map_err(|e| format!("删除 {} 失败：{e}", path.display()))?;
+                }
+            }
+            match std::fs::remove_dir(&dir) {
+                Ok(()) => "已删除开机任务、安装文件与空目录".to_string(),
+                Err(e) if e.raw_os_error() == Some(145) => {
+                    "已删除开机任务、程序与计划；安装目录内还有其它文件，已保留".to_string()
+                }
+                Err(e) => return Err(format!("删除 {} 失败：{e}", dir.display())),
+            }
         }
+    };
+
+    // 数据目录包含符号缓存、暂存 plan 与上一次 apply 错误；卸载必须一并清除。
+    let data = super::data_dir();
+    if data.exists() {
+        if super::env::load_state()?.is_some() {
+            return Err(
+                "卸载过程中检测到新的状态记录，已停止删除缓存；请先执行「清理环境」。".into(),
+            );
+        }
+        progress("删除缓存与暂存数据");
+        if let Err(e) = sys::remove_dir_force(&data, None) {
+            return Err(format!(
+                "{message}；但删除缓存目录 {} 失败：{e}",
+                data.display()
+            ));
+        }
+        message.push_str("、缓存与暂存数据");
     }
+    message.push('。');
+    Ok(message)
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {

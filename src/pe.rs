@@ -115,9 +115,8 @@ impl Parsed {
         let opt_size = u16_at(b, coff + 16).ok_or("读不到 SizeOfOptionalHeader")? as usize;
         let opt = coff + 20;
         let magic = u16_at(b, opt).ok_or("读不到 OptionalHeader.Magic")?;
-        let (is_plus, image_base, checksum, size_of_image, nrva_off, dir_off) = match magic {
+        let (image_base, checksum, size_of_image, nrva_off, dir_off) = match magic {
             0x20B => (
-                true,
                 u64_at(b, opt + 24).ok_or("读不到 ImageBase")?,
                 u32_at(b, opt + 64).ok_or("读不到 CheckSum")?,
                 u32_at(b, opt + 56).ok_or("读不到 SizeOfImage")?,
@@ -125,7 +124,6 @@ impl Parsed {
                 opt + 112,
             ),
             0x10B => (
-                false,
                 u32_at(b, opt + 28).ok_or("读不到 ImageBase")? as u64,
                 u32_at(b, opt + 64).ok_or("读不到 CheckSum")?,
                 u32_at(b, opt + 56).ok_or("读不到 SizeOfImage")?,
@@ -134,8 +132,7 @@ impl Parsed {
             ),
             m => return Err(format!("不支持的 OptionalHeader.Magic 0x{m:X}")),
         };
-        let _ = is_plus;
-        let nrva = u32_at(b, nrva_off).unwrap_or(0) as usize;
+        let nrva = u32_at(b, nrva_off).ok_or("读不到 NumberOfRvaAndSizes")? as usize;
 
         let sec_off = opt + opt_size;
         let mut sections = Vec::with_capacity(nsections);
@@ -152,12 +149,12 @@ impl Parsed {
             });
         }
 
-        let dir = |idx: usize| -> (u32, u32) {
+        let dir = |idx: usize| -> Option<(u32, u32)> {
             if idx >= nrva {
-                return (0, 0);
+                return Some((0, 0));
             }
             let off = dir_off + idx * 8;
-            (u32_at(b, off).unwrap_or(0), u32_at(b, off + 4).unwrap_or(0))
+            Some((u32_at(b, off)?, u32_at(b, off + 4)?))
         };
 
         let mut parsed = Parsed {
@@ -172,12 +169,12 @@ impl Parsed {
             functions: Vec::new(),
         };
 
-        let (reloc_rva, reloc_size) = dir(5);
+        let (reloc_rva, reloc_size) = dir(5).ok_or("读不到重定位数据目录")?;
         if reloc_rva != 0 && reloc_size != 0 {
             parsed.relocs = parse_relocs(b, &parsed, reloc_rva, reloc_size);
         }
 
-        let (dbg_rva, dbg_size) = dir(6);
+        let (dbg_rva, dbg_size) = dir(6).ok_or("读不到调试数据目录")?;
         if dbg_rva != 0 && dbg_size != 0 {
             parsed.debug = parse_debug(b, &parsed, dbg_rva, dbg_size);
         }

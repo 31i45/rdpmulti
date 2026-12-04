@@ -99,13 +99,37 @@ impl Drop for Symbols {
     }
 }
 
+fn safe_pdb_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.ends_with(".pdb")
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// 确保本地有一份与当前模块匹配的 PDB，返回符号搜索目录。
-pub fn ensure_pdb(host: &HostProfile, dir: &Path, offline: bool) -> AppResult<PathBuf> {
+///
+/// `force_fresh` 用于提权进程：缓存目录可能由普通用户在首次运行前预置，
+/// 此时必须忽略缓存并从微软符号服务器重新获取。
+pub fn ensure_pdb(
+    host: &HostProfile,
+    dir: &Path,
+    offline: bool,
+    force_fresh: bool,
+) -> AppResult<PathBuf> {
     let Some(pdb) = &host.module.pdb else {
         return Err(AppError::Unsupported(
             "模块没有调试目录，无法使用符号通路".into(),
         ));
     };
+    if !safe_pdb_name(&pdb.pdb_name) {
+        return Err(AppError::Unsupported(format!(
+            "模块调试目录中的 PDB 名称不安全：{:?}",
+            pdb.pdb_name
+        )));
+    }
     std::fs::create_dir_all(dir)
         .map_err(|e| AppError::Unsupported(format!("创建符号缓存目录失败：{e}")))?;
     let target = dir.join(&pdb.pdb_name);
@@ -113,7 +137,7 @@ pub fn ensure_pdb(host: &HostProfile, dir: &Path, offline: bool) -> AppResult<Pa
     let want = format!("{}-{}", pdb.guid.to_uppercase(), pdb.age);
 
     let have_stamp = std::fs::read_to_string(&stamp).unwrap_or_default();
-    if target.is_file() && have_stamp.trim() == want {
+    if !force_fresh && target.is_file() && have_stamp.trim() == want {
         return Ok(dir.to_path_buf());
     }
     if offline {
@@ -134,7 +158,8 @@ pub fn ensure_pdb(host: &HostProfile, dir: &Path, offline: bool) -> AppResult<Pa
     );
     download(&url, &target)
         .map_err(|e| AppError::Unsupported(format!("下载 {} 失败：{e}", pdb.pdb_name)))?;
-    let _ = std::fs::write(&stamp, want);
+    crate::atomic::write(&stamp, want.as_bytes())
+        .map_err(|e| AppError::Unsupported(format!("写入符号校验标记失败：{e}")))?;
     Ok(dir.to_path_buf())
 }
 
@@ -236,15 +261,11 @@ fn download(url: &str, out: &Path) -> Result<(), String> {
         .ok_or_else(|| "URL 缺少路径".to_string())?;
     let path = format!("/{path}");
 
-    let tmp = out.with_extension("part");
-    let result = unsafe { fetch_to_file(host, &path, &tmp) };
-    match result {
-        Ok(()) => std::fs::rename(&tmp, out).map_err(|e| e.to_string()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    // fetch_to_file 内部使用随机临时文件并原子提交，避免固定 .part 名被抢占。
+    unsafe { fetch_to_file(host, &path, out) }?;
+    // 新建缓存文件默认属主可能是用户 SID，后续安全清理会把它视为不可信。
+    let _ = crate::win::sys::set_file_owner_admin(out);
+    Ok(())
 }
 
 unsafe fn fetch_to_file(host: &str, path: &str, out: &Path) -> Result<(), String> {
@@ -303,38 +324,58 @@ unsafe fn fetch_to_file(host: &str, path: &str, out: &Path) -> Result<(), String
         }
     }
 
+    const MAX_SYMBOL_BYTES: u64 = 512 * 1024 * 1024;
+    let mut tmp = None;
     if err.is_none() {
-        let mut file = std::fs::File::create(out).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let mut read = 0u32;
-            if WinHttpReadData(
-                request,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len() as u32,
-                &mut read,
-            ) == 0
-            {
-                err = Some("WinHttpReadData 失败".into());
-                break;
+        match crate::atomic::create_temp(out) {
+            Ok((path, mut file)) => {
+                let mut total = 0u64;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let mut read = 0u32;
+                    if WinHttpReadData(
+                        request,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len() as u32,
+                        &mut read,
+                    ) == 0
+                    {
+                        err = Some("WinHttpReadData 失败".into());
+                        break;
+                    }
+                    if read == 0 {
+                        break;
+                    }
+                    total += read as u64;
+                    if total > MAX_SYMBOL_BYTES {
+                        err = Some("符号文件体积异常，已拒绝写入".into());
+                        break;
+                    }
+                    use std::io::Write;
+                    if let Err(e) = file.write_all(&buf[..read as usize]) {
+                        err = Some(format!("写文件失败：{e}"));
+                        break;
+                    }
+                }
+                let _ = file.sync_all();
+                drop(file);
+                tmp = Some(path);
             }
-            if read == 0 {
-                break;
-            }
-            use std::io::Write;
-            if let Err(e) = file.write_all(&buf[..read as usize]) {
-                err = Some(format!("写文件失败：{e}"));
-                break;
-            }
+            Err(e) => err = Some(format!("创建文件失败：{e}")),
         }
     }
 
     WinHttpCloseHandle(request);
     WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    match (err, tmp) {
+        (None, Some(tmp)) => crate::atomic::commit(&tmp, out).map_err(|e| e.to_string()),
+        (Some(e), Some(tmp)) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(e)
+        }
+        (Some(e), None) => Err(e),
+        (None, None) => Err("下载未产生文件".into()),
     }
 }
 

@@ -14,12 +14,17 @@ use windows::Win32::Foundation::{LocalFree, HLOCAL, VARIANT_FALSE, VARIANT_TRUE}
 use windows::Win32::NetworkManagement::NetManagement::{
     NERR_Success, NERR_UserNotFound, NetApiBufferFree, NetLocalGroupAddMembers,
     NetLocalGroupDelMembers, NetLocalGroupGetMembers, NetUserAdd, NetUserDel, NetUserGetInfo,
-    LOCALGROUP_MEMBERS_INFO_3, UF_DONT_EXPIRE_PASSWD, UF_SCRIPT, USER_ACCOUNT_FLAGS, USER_INFO_1,
-    USER_PRIV_USER,
+    LOCALGROUP_MEMBERS_INFO_2, LOCALGROUP_MEMBERS_INFO_3, UF_DONT_EXPIRE_PASSWD, UF_SCRIPT,
+    USER_ACCOUNT_FLAGS, USER_INFO_1, USER_PRIV_USER,
 };
 use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, INetFwRule, NetFwPolicy2};
-use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows::Win32::Security::{LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
+use windows::Win32::Security::{
+    LookupAccountNameW, LookupAccountSidW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SID_NAME_USE,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
@@ -135,7 +140,8 @@ pub fn reg_write_u32(root: HKEY, sub: &str, name: &str, value: u32) -> Result<()
 pub fn reg_delete_tree(root: HKEY, sub: &str) -> Result<(), String> {
     let sub_w = wide(sub);
     let rc = unsafe { RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr())) };
-    if rc.0 != 0 {
+    // 目标项本来就不存在时视为已删除。
+    if rc.0 != 0 && rc.0 != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.0 {
         return Err(win_err("删除注册表项", rc.0));
     }
     Ok(())
@@ -189,7 +195,8 @@ pub fn service_status(name: &str) -> Option<(u32, u32)> {
             let mut needed = 0u32;
             let ok = QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed);
             if ok.is_ok() {
-                let status = &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS);
+                let status =
+                    std::ptr::read_unaligned(buf.as_ptr() as *const SERVICE_STATUS_PROCESS);
                 out = Some((status.dwCurrentState.0, status.dwProcessId));
             }
             let _ = CloseServiceHandle(svc);
@@ -267,14 +274,11 @@ pub fn stop_service(name: &str) -> Result<(), String> {
 fn stop_dependents_with_net(name: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let net = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("System32").join("net.exe"))
-        .unwrap_or_else(|| std::path::PathBuf::from("net.exe"));
-    let out = std::process::Command::new(net)
-        .args(["stop", name, "/y"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    let net = system32_path("net.exe");
+    let mut cmd = std::process::Command::new(net);
+    cmd.args(["stop", name, "/y"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = run_output_limited(cmd, Duration::from_secs(60))
         .map_err(|e| format!("调用 net stop 失败：{e}"))?;
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stderr);
@@ -529,6 +533,7 @@ pub fn remove_from_group(group: &str, user: &str) -> Result<(), String> {
 
 pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
     let group_w = wide(group);
+    let want = account_sid_string(user)?;
     let mut buf: *mut u8 = null_mut();
     let mut read = 0u32;
     let mut total = 0u32;
@@ -536,7 +541,7 @@ pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
         NetLocalGroupGetMembers(
             PCWSTR::null(),
             PCWSTR(group_w.as_ptr()),
-            3,
+            2,
             &mut buf,
             u32::MAX,
             &mut read,
@@ -548,15 +553,12 @@ pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
         return Err(format!("读取 {group} 成员失败（NetAPI 错误 {rc}）"));
     }
     let members = unsafe {
-        std::slice::from_raw_parts(buf as *const LOCALGROUP_MEMBERS_INFO_3, read as usize)
+        std::slice::from_raw_parts(buf as *const LOCALGROUP_MEMBERS_INFO_2, read as usize)
     };
-    let found = members.iter().any(|m| {
-        let name = pwstr_text(m.lgrmi3_domainandname);
-        name.eq_ignore_ascii_case(user)
-            || name
-                .rsplit_once('\\')
-                .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(user))
-    });
+    // 按 SID 比较，避免把同名域账户误判成本地测试账户，导致漏加本地账户。
+    let found = members
+        .iter()
+        .any(|m| sid_to_string(m.lgrmi2_sid).is_some_and(|sid| sid.eq_ignore_ascii_case(&want)));
     unsafe {
         let _ = NetApiBufferFree(Some(buf as *const c_void));
     }
@@ -596,29 +598,144 @@ pub fn account_sid_string(name: &str) -> Result<String, String> {
         )
         .map_err(|_| last_error("查询账户 SID"))?;
 
-        let mut string_sid = PWSTR::null();
-        windows::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut string_sid)
-            .map_err(|_| last_error("转换 SID 字符串"))?;
-        let text = pwstr_text(string_sid);
-        let _ = LocalFree(Some(HLOCAL(string_sid.0 as *mut c_void)));
-        Ok(text)
+        sid_to_string(sid).ok_or_else(|| last_error("转换 SID 字符串"))
     }
 }
 
+fn sid_to_string(sid: PSID) -> Option<String> {
+    let mut string_sid = PWSTR::null();
+    unsafe {
+        windows::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut string_sid)
+            .ok()?;
+        let text = pwstr_text(string_sid);
+        let _ = LocalFree(Some(HLOCAL(string_sid.0 as *mut c_void)));
+        Some(text)
+    }
+}
+
+pub fn system32_dir() -> PathBuf {
+    super::system_dir()
+}
+
 pub fn system32_path(name: &str) -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .map(|p| p.join("System32").join(name))
-        .unwrap_or_else(|| PathBuf::from(name))
+    system32_dir().join(name)
 }
 
 pub fn profile_dir(name: &str) -> PathBuf {
-    let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
-    PathBuf::from(drive).join("Users").join(name)
+    super::users_dir().join(name)
+}
+
+/// 状态文件、缓存文件只信任 Administrators 或 SYSTEM 创建的内容。
+/// 把单个文件所有者改为 Administrators；提权进程新建文件默认属主仍可能是用户 SID。
+pub fn set_file_owner_admin(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(system32_path("icacls.exe"));
+    cmd.arg(path)
+        .args(["/setowner", "*S-1-5-32-544"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = run_output_limited(cmd, Duration::from_secs(10))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!(
+            "设置 {} 所有者为 Administrators 失败：{text}",
+            path.display()
+        ))
+    }
+}
+
+pub fn file_owner_is_trusted(path: &Path) -> bool {
+    let w = wide(&path.to_string_lossy());
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR(null_mut());
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(w.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut sd,
+        )
+    };
+    if rc.0 != 0 || sd.0.is_null() {
+        return false;
+    }
+    let mut text = PWSTR::null();
+    let trusted = unsafe { ConvertSidToStringSidW(owner, &mut text) }.is_ok() && {
+        let sid = pwstr_text(text);
+        sid == "S-1-5-32-544" || sid == "S-1-5-18"
+    };
+    if !text.is_null() {
+        unsafe {
+            LocalFree(Some(HLOCAL(text.0 as *mut c_void)));
+        }
+    }
+    unsafe {
+        LocalFree(Some(HLOCAL(sd.0)));
+    }
+    trusted
 }
 
 pub fn profile_list_key(sid: &str) -> String {
     format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}")
+}
+
+/// 带超时地捕获 stdout/stderr；读取线程与等待并行，避免管道写满导致假死。
+fn run_output_limited(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut data);
+        }
+        data
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut data);
+        }
+        data
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                timed_out = true;
+                break child.wait().ok();
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if timed_out {
+        return Err("命令执行超时".into());
+    }
+    Ok(std::process::Output {
+        status: status.ok_or_else(|| "命令未返回退出码".to_string())?,
+        stdout,
+        stderr,
+    })
 }
 
 fn run_limited(mut cmd: std::process::Command, timeout: Duration) -> bool {
@@ -709,18 +826,6 @@ pub fn remove_dir_force(path: &Path, restore_user: Option<&str>) -> Result<(), S
         }
     }
     if path.exists() {
-        // 最后交给系统 rd；它删除 junction 本身而不是递归目标。
-        let cmd = system32_path("cmd.exe");
-        let _ = run_limited(
-            {
-                let mut c = std::process::Command::new(cmd);
-                c.args(["/C", "rd", "/s", "/q"]).arg(path);
-                c
-            },
-            Duration::from_secs(60),
-        );
-    }
-    if path.exists() {
         // 删除失败时把账户的访问权还回去，避免目录留下却无法再次登录。
         if let Some(user) = restore_user {
             let _ = run_limited(
@@ -747,16 +852,20 @@ pub fn delete_profile(sid: &str, path: &Path) -> Result<(), String> {
         let dll = system32_path("userenv.dll");
         let lib = LoadLibraryW(PCWSTR(wide(&dll.to_string_lossy()).as_ptr()))
             .map_err(|_| last_error("加载 userenv.dll"))?;
-        let proc = GetProcAddress(lib, windows::core::s!("DeleteProfileW"))
-            .ok_or_else(|| "userenv.dll 缺少 DeleteProfileW".to_string())?;
-        let f: FnDeleteProfileW = std::mem::transmute(proc);
-        let sid_w = wide(sid);
-        let path_w = wide(&path.to_string_lossy());
-        let rc = f(sid_w.as_ptr(), path_w.as_ptr(), null());
-        if rc == 0 {
-            return Err(last_error("删除用户配置文件"));
-        }
-        Ok(())
+        let result = (|| -> Result<(), String> {
+            let proc = GetProcAddress(lib, windows::core::s!("DeleteProfileW"))
+                .ok_or_else(|| "userenv.dll 缺少 DeleteProfileW".to_string())?;
+            let f: FnDeleteProfileW = std::mem::transmute(proc);
+            let sid_w = wide(sid);
+            let path_w = wide(&path.to_string_lossy());
+            let rc = f(sid_w.as_ptr(), path_w.as_ptr(), null());
+            if rc == 0 {
+                return Err(last_error("删除用户配置文件"));
+            }
+            Ok(())
+        })();
+        let _ = windows::Win32::Foundation::FreeLibrary(lib);
+        result
     }
 }
 
@@ -898,17 +1007,35 @@ pub fn set_firewall_rule(name: &str, enabled: bool) -> Result<(), String> {
     }
 }
 
+/// 仅在该规则仍存在时设置状态；返回是否找到规则。组策略/安全软件可能已删除系统规则。
+pub fn set_firewall_rule_when_present(name: &str, enabled: bool) -> Result<bool, String> {
+    let policy = firewall_policy()?;
+    let rules = unsafe { policy.Rules() }
+        .map_err(|e| format!("读取防火墙规则失败（0x{:08X}）", e.code().0))?;
+    let rule = match unsafe { rules.Item(&BSTR::from(name)) } {
+        Ok(rule) => rule,
+        Err(e) if matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0490) => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "读取防火墙规则 {name} 失败（0x{:08X}）",
+                e.code().0
+            ))
+        }
+    };
+    unsafe {
+        rule.SetEnabled(if enabled { VARIANT_TRUE } else { VARIANT_FALSE })
+            .map_err(|e| format!("设置防火墙规则 {name} 失败（0x{:08X}）", e.code().0))?;
+    }
+    Ok(true)
+}
+
 fn netsh(args: &[&str]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let exe = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("System32").join("netsh.exe"))
-        .unwrap_or_else(|| std::path::PathBuf::from("netsh.exe"));
-    let out = std::process::Command::new(exe)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    let exe = system32_path("netsh.exe");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    let out = run_output_limited(cmd, Duration::from_secs(30))
         .map_err(|e| format!("调用 netsh 失败：{e}"))?;
     if !out.status.success() {
         let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -957,33 +1084,18 @@ pub fn set_firewall_rule_profile(name: &str, profile: &str) -> Result<(), String
 }
 
 pub fn delete_firewall_rule(name: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let exe = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("System32").join("netsh.exe"))
-        .unwrap_or_else(|| std::path::PathBuf::from("netsh.exe"));
-    let name_arg = format!("name={name}");
-    let out = std::process::Command::new(exe)
-        .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("调用 netsh 失败：{e}"))?;
-    if out.status.success() {
-        return Ok(());
+    let policy = firewall_policy()?;
+    let rules = unsafe { policy.Rules() }
+        .map_err(|e| format!("读取防火墙规则失败（0x{:08X}）", e.code().0))?;
+    match unsafe { rules.Remove(&BSTR::from(name)) } {
+        Ok(()) => Ok(()),
+        // 删除是幂等操作：规则已经不存在时视为成功。
+        Err(e) if matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0490) => Ok(()),
+        Err(e) => Err(format!(
+            "删除防火墙规则 {name} 失败（0x{:08X}）",
+            e.code().0
+        )),
     }
-    let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if text.is_empty() {
-        text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    }
-    // 删除是幂等操作：规则已经不存在时视为成功。
-    if text.contains("No rules match") || (text.contains("没有") && text.contains("匹配")) {
-        return Ok(());
-    }
-    Err(format!(
-        "删除防火墙规则 {name} 失败（netsh 退出码 {:?}）：{text}",
-        out.status.code()
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,51 +1181,71 @@ pub fn hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into())
 }
 
-pub fn acl_restrict(dir: &Path) -> Result<(), String> {
+/// 在递归 ACL 操作前拒绝树内任何重解析点，避免把权限改动引向树外。
+fn reject_reparse_tree(dir: &Path) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(path) = stack.pop() {
+        visited += 1;
+        if visited > 20_000 {
+            return Err(format!("拒绝处理条目过多的目录：{}", dir.display()));
+        }
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("读取 {} 属性失败：{e}", path.display()))?;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(format!(
-                "拒绝使用重解析点目录作为数据目录：{}",
-                dir.display()
+                "拒绝在包含重解析点的目录上递归修改 ACL：{}",
+                path.display()
             ));
         }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&path)
+                .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?
+            {
+                stack.push(
+                    entry
+                        .map_err(|e| format!("遍历 {} 失败：{e}", dir.display()))?
+                        .path(),
+                );
+            }
+        }
     }
-    let icacls = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("System32").join("icacls.exe"))
-        .unwrap_or_else(|| std::path::PathBuf::from("icacls.exe"));
+    Ok(())
+}
+
+pub fn acl_restrict(dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // 先拒绝树内任何重解析点：标准用户可以预建 junction 把递归 ACL 操作引向别处。
+    reject_reparse_tree(dir)?;
+    let icacls = system32_path("icacls.exe");
 
     // 普通用户若能预建该目录，就可能成为所有者并保留 WRITE_DAC；强制改为 Administrators。
-    let set_owner = || {
-        std::process::Command::new(&icacls)
-            .arg(dir)
-            .arg("/setowner")
-            .arg("*S-1-5-32-544")
-            .arg("/T")
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-    };
-    let owner = set_owner().map_err(|e| format!("调用 icacls 失败：{e}"))?;
-    if !owner.success() {
-        let takeown = std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .map(|p| p.join("System32").join("takeown.exe"))
-            .unwrap_or_else(|| std::path::PathBuf::from("takeown.exe"));
+    // /L 只作用于链接本身，避免任何链接被 icacls 跟随。
+    let mut set_owner = std::process::Command::new(&icacls);
+    set_owner
+        .arg(dir)
+        .arg("/setowner")
+        .arg("*S-1-5-32-544")
+        .arg("/T")
+        .arg("/L")
+        .creation_flags(CREATE_NO_WINDOW);
+    let owner_ok = run_limited(set_owner, Duration::from_secs(30));
+    if !owner_ok {
+        let takeown = system32_path("takeown.exe");
         // 旧版本可能已经用 /T /inheritance:r 把访问权剥掉；takeown 递归恢复所有权。
         // 所有者改为 Administrators 后，即使 setowner 无法再次执行，也能继续写 DACL。
-        let out = std::process::Command::new(takeown)
-            .arg("/f")
+        let mut cmd = std::process::Command::new(takeown);
+        cmd.arg("/f")
             .arg(dir)
             .arg("/a")
             .arg("/r")
             .arg("/d")
             .arg("y")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = run_output_limited(cmd, Duration::from_secs(60))
             .map_err(|e| format!("调用 takeown 失败：{e}"))?;
         if !out.status.success() {
             let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1121,8 +1253,7 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
                 text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             }
             return Err(format!(
-                "设置目录所有者失败（icacls {:?} / takeown {:?}）：{}；{text}",
-                owner.code(),
+                "设置目录所有者失败（icacls / takeown {:?}）：{}；{text}",
                 out.status.code(),
                 dir.display()
             ));
@@ -1130,10 +1261,9 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
     }
 
     let run = |args: &[&std::ffi::OsStr]| -> Result<(), String> {
-        let out = std::process::Command::new(&icacls)
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
+        let mut cmd = std::process::Command::new(&icacls);
+        cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+        let out = run_output_limited(cmd, Duration::from_secs(30))
             .map_err(|e| format!("调用 icacls 失败：{e}"))?;
         if out.status.success() {
             return Ok(());

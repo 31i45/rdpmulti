@@ -1,10 +1,41 @@
 //! 执行期：读 plan → 校验 → 写 → 回读 → 报告。零网络、零符号。
 
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
 use crate::errors::{AppError, AppResult};
 use crate::host::{HostProfile, Verdict};
 use crate::mem::ProcMem;
 use crate::plan::Plan;
 use crate::proc;
+
+/// 串行化所有 apply：开机任务、手动 run_now 与其它 SYSTEM 调用不能交错写同一份映像。
+struct ApplyGuard(HANDLE);
+
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn apply_lock() -> AppResult<ApplyGuard> {
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Global\\rdpmulti.apply"))
+            .map_err(|e| AppError::Unsupported(format!("创建 apply 互斥体失败：{e}")))?;
+        let wait = WaitForSingleObject(handle, 120_000);
+        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+            let _ = CloseHandle(handle);
+            return Err(AppError::Unsupported(
+                "另一个 apply 正在运行，等待超时；请稍后重试".into(),
+            ));
+        }
+        Ok(ApplyGuard(handle))
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Outcome {
@@ -29,6 +60,7 @@ pub fn require_system() -> AppResult<()> {
 
 pub fn run(host: &HostProfile, plan: &Plan) -> AppResult<Outcome> {
     require_system()?;
+    let _lock = apply_lock()?;
     if let Verdict::Unsupported(m) = host.verdict() {
         return Err(AppError::Unsupported(m));
     }
@@ -117,44 +149,40 @@ pub fn run(host: &HostProfile, plan: &Plan) -> AppResult<Outcome> {
         let addr = module.base + op.rva() as u64;
         let original = match mem.read(addr, op.byte_len()) {
             Ok(v) => v,
-            Err(e) => {
-                rollback(&mem, &done);
-                return Err(e);
-            }
+            Err(e) => return Err(append(e, &rollback(&mem, &done))),
         };
         // 两遍之间如果内存被热补丁/其他实例改动，拒绝覆盖未知字节。
         if let Some(exp) = op.expect() {
             if original != exp {
-                rollback(&mem, &done);
-                return Err(AppError::Verify(format!(
+                let e = AppError::Verify(format!(
                     "第 {} 项（RVA 0x{:X}）在写入前发生变化，已回滚",
                     i + 1,
                     op.rva()
-                )));
+                ));
+                return Err(append(e, &rollback(&mem, &done)));
             }
         }
         if let Err(e) = mem.write_code(addr, &op.target()) {
             // WriteProcessMemory 可能部分写入；先尽量恢复原字节，再回滚已完成的项。
-            let _ = mem.write_code(addr, &original);
-            rollback(&mem, &done);
-            return Err(e);
+            let e = match mem.write_code(addr, &original) {
+                Ok(()) => e,
+                Err(restore) => AppError::Write(format!(
+                    "{}；原字节恢复失败：{}",
+                    e.message(),
+                    restore.message()
+                )),
+            };
+            return Err(append(e, &rollback(&mem, &done)));
         }
         done.push((addr, original));
 
         match mem.read(addr, op.byte_len()) {
             Ok(back) if back == op.target() => {}
             Ok(back) => {
-                rollback(&mem, &done);
-                return Err(AppError::Write(format!(
-                    "第 {} 项回读不一致：{:02X?}",
-                    i + 1,
-                    back
-                )));
+                let e = AppError::Write(format!("第 {} 项回读不一致：{:02X?}", i + 1, back));
+                return Err(append(e, &rollback(&mem, &done)));
             }
-            Err(e) => {
-                rollback(&mem, &done);
-                return Err(e);
-            }
+            Err(e) => return Err(append(e, &rollback(&mem, &done))),
         }
     }
 
@@ -165,15 +193,37 @@ pub fn run(host: &HostProfile, plan: &Plan) -> AppResult<Outcome> {
     })
 }
 
-fn rollback(mem: &ProcMem, done: &[(u64, Vec<u8>)]) {
+fn rollback(mem: &ProcMem, done: &[(u64, Vec<u8>)]) -> Vec<String> {
+    let mut failures = Vec::new();
     for (addr, bytes) in done.iter().rev() {
-        let _ = mem.write_code(*addr, bytes);
+        if let Err(e) = mem.write_code(*addr, bytes) {
+            failures.push(format!("回滚 0x{addr:X} 失败：{}", e.message()));
+        }
+    }
+    failures
+}
+
+/// 把回滚失败附加到原始错误上，避免调用方误以为内存已完全恢复。
+fn append(err: AppError, failures: &[String]) -> AppError {
+    if failures.is_empty() {
+        return err;
+    }
+    let message = format!(
+        "{}；另外回滚未完全成功：{}",
+        err.message(),
+        failures.join("；")
+    );
+    match err {
+        AppError::Usage(_) => AppError::Usage(message),
+        AppError::Unsupported(_) => AppError::Unsupported(message),
+        AppError::Verify(_) => AppError::Verify(message),
+        AppError::Write(_) => AppError::Write(message),
     }
 }
 
 /// 磁盘 termsrv.dll 与 TermService 内存里映射的映像必须一致，
 /// 否则热修复/更新后可能会把新 plan 的 RVA 写到旧映像上。
-fn verify_memory_image(mem: &ProcMem, base: u64, host: &HostProfile) -> AppResult<()> {
+pub(crate) fn verify_memory_image(mem: &ProcMem, base: u64, host: &HostProfile) -> AppResult<()> {
     let hdr = mem.read(base, 0x200)?;
     let (timestamp, size_of_image, checksum) = pe_header_fields(&hdr)?;
     if timestamp != host.module.pe.timestamp

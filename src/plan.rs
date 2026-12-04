@@ -97,6 +97,20 @@ impl Op {
 
 impl Plan {
     pub fn load(path: &Path) -> AppResult<Self> {
+        const MAX_PLAN_BYTES: u64 = 1024 * 1024;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            AppError::Unsupported(format!(
+                "读不到 {}：{e}（先运行 rdpmulti resolve）",
+                path.display()
+            ))
+        })?;
+        if meta.len() > MAX_PLAN_BYTES {
+            return Err(AppError::Verify(format!(
+                "{} 体积异常（{} 字节），拒绝加载",
+                path.display(),
+                meta.len()
+            )));
+        }
         let text = std::fs::read_to_string(path).map_err(|e| {
             AppError::Unsupported(format!(
                 "读不到 {}：{e}（先运行 rdpmulti resolve）",
@@ -113,10 +127,7 @@ impl Plan {
     pub fn store(&self, path: &Path) -> AppResult<()> {
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| AppError::Verify(format!("plan 序列化失败：{e}")))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text.as_bytes())
-            .map_err(|e| AppError::Verify(format!("写入 {} 失败：{e}", tmp.display())))?;
-        std::fs::rename(&tmp, path)
+        crate::atomic::write(path, text.as_bytes())
             .map_err(|e| AppError::Verify(format!("落盘 {} 失败：{e}", path.display())))?;
         Ok(())
     }
@@ -258,7 +269,7 @@ impl Plan {
 }
 
 fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
+    sha.get(..12).unwrap_or(sha)
 }
 
 mod hex_u32 {

@@ -89,7 +89,7 @@ pub fn is_system() -> bool {
             return false;
         }
         // TOKEN_USER { Sid: PSID, Attributes: u32 }
-        let sid = *(buf.as_ptr() as *const *const u8);
+        let sid = std::ptr::read_unaligned(buf.as_ptr() as *const *const u8);
         if sid.is_null() {
             return false;
         }
@@ -162,6 +162,7 @@ pub fn service_status(name: &str) -> Option<(u32, u32)> {
 pub fn ensure_term_service_running() -> AppResult<u32> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut started = false;
+    let mut start_error: Option<u32> = None;
 
     while Instant::now() < deadline {
         if let Some((state, pid)) = service_status("TermService") {
@@ -181,8 +182,13 @@ pub fn ensure_term_service_running() -> AppResult<u32> {
                         SERVICE_START | SERVICE_QUERY_STATUS,
                     );
                     if !svc.is_null() {
-                        // 已在运行（1056）不算错误
-                        StartServiceW(svc, 0, std::ptr::null());
+                        if StartServiceW(svc, 0, std::ptr::null()) == 0 {
+                            // 1056 = ERROR_SERVICE_ALREADY_RUNNING，不算错误。
+                            let code = windows_sys::Win32::Foundation::GetLastError();
+                            if code != 1056 {
+                                start_error = Some(code);
+                            }
+                        }
                         CloseServiceHandle(svc);
                     }
                     CloseServiceHandle(scm);
@@ -192,9 +198,10 @@ pub fn ensure_term_service_running() -> AppResult<u32> {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    Err(AppError::Unsupported(
-        "TermService 未能在 20 秒内进入运行状态".into(),
-    ))
+    Err(AppError::Unsupported(match start_error {
+        Some(code) => format!("TermService 启动失败（Win32 错误 {code}）"),
+        None => "TermService 未能在 20 秒内进入运行状态".into(),
+    }))
 }
 
 /// 等待指定模块出现在目标进程中。
@@ -220,8 +227,8 @@ pub struct LoadedModule {
     pub path: String,
 }
 
-/// 枚举目标进程模块，按文件名（不区分大小写）匹配。
-pub fn loaded_module(pid: u32, module: &str) -> AppResult<LoadedModule> {
+/// 枚举目标进程模块，按文件名（不区分大小写）匹配；未找到返回 None。
+pub fn find_module(pid: u32, module: &str) -> AppResult<Option<LoadedModule>> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE || snap.is_null() {
@@ -244,8 +251,13 @@ pub fn loaded_module(pid: u32, module: &str) -> AppResult<LoadedModule> {
             ok = Module32NextW(snap, &mut entry);
         }
         CloseHandle(snap);
-        found.ok_or_else(|| AppError::Unsupported(format!("进程 {pid} 中未找到 {module}")))
+        Ok(found)
     }
+}
+
+pub fn loaded_module(pid: u32, module: &str) -> AppResult<LoadedModule> {
+    find_module(pid, module)?
+        .ok_or_else(|| AppError::Unsupported(format!("进程 {pid} 中未找到 {module}")))
 }
 
 fn utf16z(buf: &[u16]) -> String {

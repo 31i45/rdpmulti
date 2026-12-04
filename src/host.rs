@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
 use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
@@ -16,9 +16,6 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_ANY};
-use windows_sys::Win32::System::RemoteDesktop::{
-    WTSEnumerateSessionsW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
-};
 
 use crate::errors::{AppError, AppResult};
 use crate::pe::{DebugInfo, Parsed};
@@ -65,9 +62,7 @@ pub struct HostProfile {
     pub module: ModuleInfo,
     pub service: ServiceInfo,
     pub rdp_deny: Option<u32>,
-    pub rdp_port: u16,
     pub listener_rdp: Option<bool>,
-    pub active_sessions: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,10 +91,16 @@ impl HostProfile {
         if self.arch != "x64" {
             return Verdict::Unsupported(format!("不支持此架构：{}", self.arch));
         }
+        if self.product_type == ProductType::Unknown {
+            return Verdict::Unsupported("无法确认系统产品类型（ProductType 读取失败）".into());
+        }
         if self.product_type == ProductType::Server {
             return Verdict::Unsupported("服务器版不在首版范围内".into());
         }
-        if self.build > 0 && self.build < 22_000 {
+        if self.build == 0 {
+            return Verdict::Unsupported("无法读取 Windows 内部版本号".into());
+        }
+        if self.build < 22_000 {
             return Verdict::Unsupported(format!(
                 "Windows 10（build {}）不在支持范围，首版只验证 Windows 11",
                 self.build
@@ -168,7 +169,6 @@ impl HostProfile {
         .filter(|p| *p != 0)
         .unwrap_or(3389);
         let listener_rdp = listening_port(rdp_port);
-        let active_sessions = wts_active_sessions();
 
         Ok(HostProfile {
             os_name,
@@ -191,9 +191,7 @@ impl HostProfile {
             },
             service,
             rdp_deny,
-            rdp_port,
             listener_rdp,
-            active_sessions,
         })
     }
 }
@@ -218,8 +216,7 @@ pub fn edition_display(edition: &str) -> String {
 }
 
 pub fn system32_dir() -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    PathBuf::from(root).join("System32")
+    crate::win::sys::system32_dir()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -298,7 +295,11 @@ pub fn sha256_hex(data: &[u8]) -> Option<String> {
             BCryptCloseAlgorithmProvider(alg, 0);
             return None;
         }
-        let _ = BCryptHashData(hash, data.as_ptr(), data.len() as u32, 0);
+        if BCryptHashData(hash, data.as_ptr(), data.len() as u32, 0) != 0 {
+            BCryptDestroyHash(hash);
+            BCryptCloseAlgorithmProvider(alg, 0);
+            return None;
+        }
         let mut out = [0u8; 32];
         let rc = BCryptFinishHash(hash, out.as_mut_ptr(), out.len() as u32, 0);
         BCryptDestroyHash(hash);
@@ -326,11 +327,17 @@ fn os_build() -> Option<u32> {
         if ntdll.is_null() {
             return None;
         }
-        let proc = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast())?;
+        let proc = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast());
+        let Some(proc) = proc else {
+            FreeLibrary(ntdll);
+            return None;
+        };
         let f: FnRtlGetVersion = std::mem::transmute(proc);
         let mut vi: OsVersionInfoW = std::mem::zeroed();
         vi.size = std::mem::size_of::<OsVersionInfoW>() as u32;
-        if f(&mut vi) != 0 {
+        let rc = f(&mut vi);
+        FreeLibrary(ntdll);
+        if rc != 0 {
             return None;
         }
         Some(vi.build)
@@ -481,21 +488,6 @@ fn listening_port(port: u16) -> Option<bool> {
         }
     }
     Some(found)
-}
-
-fn wts_active_sessions() -> Option<u32> {
-    let mut info: *mut WTS_SESSION_INFOW = null_mut();
-    let mut count = 0u32;
-    let server: HANDLE = WTS_CURRENT_SERVER_HANDLE;
-    let ok = unsafe { WTSEnumerateSessionsW(server, 0, 1, &mut info, &mut count) };
-    if ok == 0 || info.is_null() {
-        return None;
-    }
-    let sessions = unsafe { std::slice::from_raw_parts(info, count as usize) };
-    // WTSActive == 0
-    let active = sessions.iter().filter(|s| s.State == 0).count() as u32;
-    unsafe { WTSFreeMemory(info as *mut c_void) };
-    Some(active)
 }
 
 #[cfg(test)]

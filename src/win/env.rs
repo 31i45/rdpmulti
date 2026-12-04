@@ -23,6 +23,9 @@ pub struct PrepareState {
     /// 实际 RDP 端口对应的自建规则；清理时删除。
     #[serde(default)]
     pub created_firewall: Vec<String>,
+    /// 原本被禁用的既有规则；清理时恢复为禁用，而不是删除。
+    #[serde(default)]
+    pub disabled_firewall: Vec<String>,
     #[serde(default)]
     pub test_user: Option<String>,
     #[serde(default)]
@@ -77,12 +80,11 @@ fn apply_error_path() -> std::path::PathBuf {
 }
 
 pub fn record_apply_error(message: &str) {
-    let path = apply_error_path();
-    let _ = std::fs::create_dir_all(data_dir());
-    let tmp = path.with_extension("txt.tmp");
-    if std::fs::write(&tmp, message).is_ok() {
-        let _ = std::fs::rename(tmp, path);
+    // 该函数会以 SYSTEM 身份运行；目录来源不可信时宁可丢失错误详情，也不写进被劫持的位置。
+    if ensure_data_dir().is_err() {
+        return;
     }
+    let _ = crate::atomic::write(&apply_error_path(), message.as_bytes());
 }
 
 pub fn clear_apply_error() {
@@ -90,7 +92,11 @@ pub fn clear_apply_error() {
 }
 
 pub fn last_apply_error() -> Option<String> {
-    std::fs::read_to_string(apply_error_path())
+    let path = apply_error_path();
+    if !sys::file_owner_is_trusted(&path) {
+        return None;
+    }
+    std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -100,6 +106,13 @@ pub fn load_state() -> Result<Option<PrepareState>, String> {
     let path = state_path();
     if !path.exists() {
         return Ok(None);
+    }
+    // 预置的状态文件不能影响清理决策：只读取 Administrators/SYSTEM 创建的内容。
+    if !sys::file_owner_is_trusted(&path) {
+        return Err(format!(
+            "状态文件 {} 的属主不是 Administrators/SYSTEM，已拒绝读取。\n请确认来源并删除该文件后重试。",
+            path.display()
+        ));
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("读取状态文件 {} 失败：{e}", path.display()))?;
@@ -119,11 +132,11 @@ fn save_state(state: &PrepareState) -> Result<(), String> {
     }
     let text =
         serde_json::to_string_pretty(state).map_err(|e| format!("状态文件序列化失败：{e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("替换 {} 失败：{e}", path.display()));
+    crate::atomic::write(&path, text.as_bytes())
+        .map_err(|e| format!("替换 {} 失败：{e}", path.display()))?;
+    if let Err(e) = sys::set_file_owner_admin(&path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
     }
     Ok(())
 }
@@ -135,14 +148,54 @@ pub fn validate_account_name(name: &str) -> Result<(), &'static str> {
     if name.encode_utf16().count() > 20 {
         return Err("账户名最长 20 个字符（Windows 按 UTF-16 单元计算）");
     }
-    if name.chars().any(|c| r"\/[]:;|=,+*?<>@".contains(c)) {
-        return Err("账户名不能包含 \\ / [ ] : ; | = , + * ? < > @ 等字符");
+    // 这些字符会进入 icacls/cmd/net 的语法或命令行展开，必须直接拒绝。
+    if name
+        .chars()
+        .any(|c| c.is_control() || r#"\/[]:;|=,+*?<>@"&^%()!$'{}`"#.contains(c))
+    {
+        return Err("账户名包含会破坏系统命令行或路径语义的字符");
     }
     if name.ends_with('.') {
         return Err("账户名不能以句点结尾");
     }
     if name.trim() != name {
         return Err("账户名首尾不能有空格");
+    }
+    const RESERVED: &[&str] = &[
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+        "PUBLIC",
+        "DEFAULT",
+        "DEFAULT USER",
+        "ALL USERS",
+        "SYSTEM",
+        "LOCAL SERVICE",
+        "NETWORK SERVICE",
+        "TRUSTEDINSTALLER",
+        "DEFAULTACCOUNT",
+    ];
+    if RESERVED.contains(&name.to_ascii_uppercase().as_str()) {
+        return Err("该名称是 Windows 保留账户或设备名，不能用于测试账户");
     }
     Ok(())
 }
@@ -168,9 +221,108 @@ pub fn state_summary() -> Option<String> {
 }
 
 pub fn ensure_data_dir() -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let dir = data_dir();
+    let mut existed = false;
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+            // 根目录本身是链接/交接点：只删除链接，绝不把清理和 ACL 操作引向目标。
+            if meta.is_dir() {
+                std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_file(&dir))
+            } else {
+                std::fs::remove_file(&dir)
+            }
+            .map_err(|e| format!("移除不可信数据目录链接 {} 失败：{e}", dir.display()))?;
+        }
+        Ok(meta) => {
+            if !meta.is_dir() {
+                std::fs::remove_file(&dir)
+                    .map_err(|e| format!("移除数据目录位置的普通文件失败：{e}"))?;
+            } else {
+                existed = true;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取 {} 属性失败：{e}", dir.display())),
+    }
+    let trusted = existed && sys::file_owner_is_trusted(&dir);
+    // 首次运行前标准用户可以预建 ProgramData\rdpmulti 并塞入 plan/state/cache。
+    // 只要根目录不是管理员或 SYSTEM 创建的，就整棵清掉并重建，绝不继承其内容。
+    if existed && !trusted {
+        std::fs::remove_dir_all(&dir).map_err(|e| {
+            format!(
+                "数据目录 {} 来源不可信且无法清理：{e}；请手动检查后重试",
+                dir.display()
+            )
+        })?;
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
-    sys::acl_restrict(&dir)
+    // 根目录可信不代表子项可信：旧版本可能留下宽松 ACL，标准用户可预置状态/PDB。
+    // 在递归 setowner 前删除所有非管理员/SYSTEM 拥有的条目，避免把攻击者文件“洗白”。
+    purge_untrusted_entries(&dir)?;
+    sys::acl_restrict(&dir)?;
+    if existed && !trusted {
+        // 清理“删除”和“重建”之间可能被重新放入的残留。
+        let _ = std::fs::remove_file(state_path());
+        let _ = std::fs::remove_file(apply_error_path());
+        let _ = std::fs::remove_dir_all(dir.join("staging"));
+        let _ = std::fs::remove_dir_all(dir.join("sym"));
+    }
+    Ok(())
+}
+
+/// 删除数据目录内不属于 Administrators/SYSTEM 的条目；不跟随任何重解析点。
+fn purge_untrusted_entries(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(path) = stack.pop() {
+        visited += 1;
+        if visited > 20_000 {
+            return Err(format!("拒绝处理条目过多的数据目录：{}", dir.display()));
+        }
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("读取 {} 属性失败：{e}", path.display()))?;
+        let reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        if path == dir {
+            // 创建后若被替换为链接/交接点，立即中止，绝不遍历目标树。
+            if reparse {
+                return Err(format!(
+                    "数据目录 {} 在创建后被替换为重解析点，已中止",
+                    dir.display()
+                ));
+            }
+        }
+        let untrusted = path != dir && !sys::file_owner_is_trusted(&path);
+        if path != dir && (reparse || untrusted) {
+            // 只删除链接本身或不可信子树，绝不把操作引向目录外。
+            let removed = if reparse && !meta.is_dir() {
+                std::fs::remove_file(&path)
+            } else if reparse {
+                std::fs::remove_dir(&path).or_else(|_| std::fs::remove_file(&path))
+            } else if meta.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            removed.map_err(|e| format!("清理不可信条目 {} 失败：{e}", path.display()))?;
+            continue;
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&path)
+                .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?
+            {
+                stack.push(
+                    entry
+                        .map_err(|e| format!("遍历 {} 失败：{e}", path.display()))?
+                        .path(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn service_pid() -> Option<u32> {
@@ -222,28 +374,21 @@ fn ensure_custom_firewall_rule(
     let name = format!("rdpmulti-RDP-{protocol}-{port}");
     let existing = sys::firewall_rule_enabled(&name);
     let mut created = false;
+    let mut re_enabled = false;
     match existing {
         Some(true) => {
-            if let Err(e) = sys::set_firewall_rule_profile(&name, "any") {
-                if required {
-                    return Err(e);
-                }
-                progress(&format!("提示：{e}"));
-            }
+            // 既有且已启用：保持原样，不篡改配置，也不需要记录。
+            return Ok(());
         }
         Some(false) => {
-            if let Err(e) = sys::set_firewall_rule_profile(&name, "any") {
-                if required {
-                    return Err(e);
-                }
-                progress(&format!("提示：{e}"));
-            }
             if let Err(e) = sys::set_firewall_rule(&name, true) {
                 if required {
                     return Err(format!("启用防火墙规则 {name} 失败：{e}"));
                 }
                 progress(&format!("提示：{e}（UDP 规则不影响 TCP 连接）"));
+                return Ok(());
             }
+            re_enabled = true;
         }
         None => {
             progress(&format!("创建防火墙规则 {name}"));
@@ -260,16 +405,18 @@ fn ensure_custom_firewall_rule(
         }
     }
 
-    if !state.created_firewall.iter().any(|r| r == &name) {
+    if created {
         state.created_firewall.push(name.clone());
-        if let Err(e) = save_state(state) {
-            if created {
-                let _ = sys::delete_firewall_rule(&name);
-            } else if existing == Some(false) {
-                let _ = sys::set_firewall_rule(&name, false);
-            }
-            return Err(format!("记录防火墙状态失败，已撤销改动：{e}"));
+    } else if re_enabled {
+        state.disabled_firewall.push(name.clone());
+    }
+    if let Err(e) = save_state(state) {
+        if created {
+            let _ = sys::delete_firewall_rule(&name);
+        } else if re_enabled {
+            let _ = sys::set_firewall_rule(&name, false);
         }
+        return Err(format!("记录防火墙状态失败，已撤销改动：{e}"));
     }
     Ok(())
 }
@@ -404,7 +551,7 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
 
     progress("加入 Remote Desktop Users");
     let group = sys::remote_desktop_group()?;
-    let was_member = sys::is_group_member(&group, name).unwrap_or(false);
+    let was_member = sys::is_group_member(&group, name)?;
     if !was_member {
         sys::add_to_group(&group, name)?;
         st.added_to_group = Some(true);
@@ -453,10 +600,11 @@ pub fn account_is_ours(name: &str) -> bool {
 }
 
 pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
-    // 先尝试读取；失败通常是旧版本 ACL 损坏，此时再修复后重读。
+    // 必须先收紧/清理不可信的数据目录，再读取状态；否则预置状态会参与清理决策。
+    let fixed = ensure_data_dir();
     let mut loaded = load_state();
     if loaded.is_err() {
-        if let Err(fix) = ensure_data_dir() {
+        if let Err(fix) = fixed {
             return Err(format!(
                 "{}\n尝试修复数据目录权限失败：{fix}",
                 loaded.err().unwrap_or_default()
@@ -464,8 +612,6 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         }
         loaded = load_state();
     }
-    // 收紧权限是安全加固，但不应阻断已经能读到状态的还原流程。
-    let _ = ensure_data_dir();
     let Some(state) = loaded? else {
         return Err("没有可清理的记录：prepare-state.json 不存在。".into());
     };
@@ -484,9 +630,7 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
             "拒绝清理当前正在使用的账户 {name}；请换一个管理员账户运行后再试。"
         ));
     }
-    let users_root =
-        std::path::PathBuf::from(std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into()))
-            .join("Users");
+    let users_root = super::users_dir();
     let profile = sys::profile_dir(&name);
     if profile.parent() != Some(users_root.as_path()) {
         return Err(format!(
@@ -505,7 +649,7 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
     };
 
     let mut errors = Vec::new();
-    let mut leftovers = Vec::new();
+    let mut leftovers: Vec<String> = Vec::new();
     let mut profile_stuck = false;
     if created {
         progress("注销该账户的所有会话");
@@ -555,17 +699,27 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
                 profile.display()
             ));
         } else {
-            progress("删除本地账户");
-            if sys::user_exists(&name) {
-                if let Err(e) = sys::delete_user(&name) {
-                    errors.push(format!("删除账户 {name} 失败：{e}"));
-                }
-            }
-            if let Some(sid) = &sid {
-                let _ = sys::reg_delete_tree(
+            // 先删 ProfileList 再删账户：失败时账户仍在，下次清理还能取到 SID 重试。
+            let profile_list_ok = match &sid {
+                Some(sid) => match sys::reg_delete_tree(
                     windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
                     &sys::profile_list_key(sid),
-                );
+                ) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        errors.push(format!("删除 ProfileList\\{sid} 失败：{e}"));
+                        false
+                    }
+                },
+                None => true,
+            };
+            if profile_list_ok {
+                progress("删除本地账户");
+                if sys::user_exists(&name) {
+                    if let Err(e) = sys::delete_user(&name) {
+                        errors.push(format!("删除账户 {name} 失败：{e}"));
+                    }
+                }
             }
         }
     } else {
@@ -580,12 +734,17 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         };
         if sid_matches {
             progress("移除 Remote Desktop Users 组成员关系");
-            if let Ok(group) = sys::remote_desktop_group() {
-                if sys::is_group_member(&group, &name).unwrap_or(false) {
-                    if let Err(e) = sys::remove_from_group(&group, &name) {
-                        errors.push(format!("移除 {name} 的远程桌面组成员关系失败：{e}"));
+            match sys::remote_desktop_group() {
+                Ok(group) => match sys::is_group_member(&group, &name) {
+                    Ok(true) => {
+                        if let Err(e) = sys::remove_from_group(&group, &name) {
+                            errors.push(format!("移除 {name} 的远程桌面组成员关系失败：{e}"));
+                        }
                     }
-                }
+                    Ok(false) => {}
+                    Err(e) => errors.push(format!("查询 {name} 的远程桌面组成员关系失败：{e}")),
+                },
+                Err(e) => errors.push(format!("读取 Remote Desktop Users 组失败：{e}")),
             }
         } else {
             progress("账户 SID 与记录不一致，保留组成员关系");
@@ -603,6 +762,17 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
             errors.push(format!("删除自建防火墙规则 {rule} 失败：{e}"));
         }
     }
+    for rule in &state.disabled_firewall {
+        if !rule.starts_with("rdpmulti-RDP-") {
+            errors.push(format!("状态文件包含异常的防火墙规则名，已忽略：{rule}"));
+            continue;
+        }
+        match sys::set_firewall_rule_when_present(rule, false) {
+            Ok(true) => {}
+            Ok(false) => progress(&format!("防火墙规则 {rule} 已不存在，跳过还原")),
+            Err(e) => errors.push(format!("恢复防火墙规则 {rule} 为禁用失败：{e}")),
+        }
+    }
     const SYSTEM_RDP_RULES: &[&str] = &[
         "RemoteDesktop-UserMode-In-TCP",
         "RemoteDesktop-UserMode-In-UDP",
@@ -613,10 +783,9 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
             continue;
         }
         if let Some(original) = original {
-            match sys::set_firewall_rule(rule, *original) {
-                Ok(()) => {}
-                // 组策略/安全软件可能删除了系统规则；它已不存在，无需也无法还原。
-                Err(e) if e.contains("防火墙规则不存在") => {
+            match sys::set_firewall_rule_when_present(rule, *original) {
+                Ok(true) => {}
+                Ok(false) => {
                     progress(&format!("系统防火墙规则 {rule} 已不存在，跳过还原"));
                 }
                 Err(e) => errors.push(format!("还原防火墙 {rule} 失败：{e}")),
@@ -651,18 +820,21 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
 
     if created {
         if sys::user_exists(&name) {
-            leftovers.push("账户仍存在");
+            leftovers.push("账户仍存在".into());
         }
         if profile.exists() {
-            leftovers.push("配置文件目录仍存在");
+            leftovers.push("配置文件目录仍存在".into());
         }
         if sys::user_has_sessions(&name) {
-            leftovers.push("仍有会话残留");
+            leftovers.push("仍有会话残留".into());
         }
-        if let Ok(group) = sys::remote_desktop_group() {
-            if sys::is_group_member(&group, &name).unwrap_or(false) {
-                leftovers.push("仍属于 Remote Desktop Users");
-            }
+        match sys::remote_desktop_group() {
+            Ok(group) => match sys::is_group_member(&group, &name) {
+                Ok(true) => leftovers.push("仍属于 Remote Desktop Users".into()),
+                Ok(false) => {}
+                Err(e) => leftovers.push(format!("无法确认 Remote Desktop Users 成员关系：{e}")),
+            },
+            Err(e) => leftovers.push(format!("无法读取 Remote Desktop Users 组：{e}")),
         }
     }
 
@@ -723,6 +895,10 @@ mod tests {
         assert!(validate_account_name(&"😀".repeat(10)).is_ok());
         assert!(validate_account_name(&"😀".repeat(11)).is_err());
         assert!(validate_account_name("..").is_err());
+        assert!(validate_account_name("x&calc").is_err());
+        assert!(validate_account_name("Public").is_err());
+        assert!(validate_account_name("CON").is_err());
+        assert!(validate_account_name("默认账户").is_ok());
     }
 
     #[test]

@@ -17,7 +17,23 @@ pub enum CheckState {
     /// 打了一部分
     Partial(usize),
     /// 环境不满足，无法判定
-    Unsupported(String),
+    Unsupported(Unsupported),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unsupported {
+    /// TermService 进程尚未加载 termsrv.dll（通常先启用 RDP 即可）
+    ModuleNotLoaded,
+    Other(String),
+}
+
+impl Unsupported {
+    pub fn message(&self) -> &str {
+        match self {
+            Unsupported::ModuleNotLoaded => "TermService 尚未加载 termsrv.dll",
+            Unsupported::Other(m) => m,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -41,17 +57,17 @@ pub fn run(host: &HostProfile, plan: Option<&Plan>, plan_path: &Path) -> AppResu
     if let Verdict::Unsupported(m) = host.verdict() {
         return Ok(Check {
             total: 0,
-            state: CheckState::Unsupported(m),
+            state: CheckState::Unsupported(Unsupported::Other(m)),
         });
     }
 
     let Some(plan) = plan else {
         return Ok(Check {
             total: 0,
-            state: CheckState::Unsupported(format!(
+            state: CheckState::Unsupported(Unsupported::Other(format!(
                 "未找到计划文件 {}；点击「一键启用」会自动生成",
                 plan_path.display()
-            )),
+            ))),
         });
     };
     plan.validate(host, &host.module.pe)?;
@@ -59,13 +75,15 @@ pub fn run(host: &HostProfile, plan: Option<&Plan>, plan_path: &Path) -> AppResu
     if !host.service.running {
         return Ok(Check {
             total: plan.ops.len(),
-            state: CheckState::Unsupported("TermService 未运行，补丁未生效".into()),
+            state: CheckState::Unsupported(Unsupported::Other(
+                "TermService 未运行，补丁未生效".into(),
+            )),
         });
     }
     let Some(pid) = host.service.pid else {
         return Ok(Check {
             total: plan.ops.len(),
-            state: CheckState::Unsupported("TermService 没有宿主进程".into()),
+            state: CheckState::Unsupported(Unsupported::Other("TermService 没有宿主进程".into())),
         });
     };
     match proc::process_name(pid) {
@@ -73,47 +91,55 @@ pub fn run(host: &HostProfile, plan: Option<&Plan>, plan_path: &Path) -> AppResu
         Some(name) => {
             return Ok(Check {
                 total: plan.ops.len(),
-                state: CheckState::Unsupported(format!(
+                state: CheckState::Unsupported(Unsupported::Other(format!(
                     "承载 TermService 的进程 PID {pid} 是 {name}，不是 svchost.exe"
-                )),
+                ))),
             })
         }
         None => {
             return Ok(Check {
                 total: plan.ops.len(),
-                state: CheckState::Unsupported(format!("无法确认 PID {pid} 的进程映像名")),
+                state: CheckState::Unsupported(Unsupported::Other(format!(
+                    "无法确认 PID {pid} 的进程映像名"
+                ))),
             })
         }
     }
-    let module = match proc::loaded_module(pid, "termsrv.dll") {
-        Ok(m) => m,
-        Err(e) if e.message().contains("未找到") => {
+    let module = match proc::find_module(pid, "termsrv.dll") {
+        Ok(Some(m)) => m,
+        Ok(None) => {
             return Ok(Check {
                 total: plan.ops.len(),
-                state: CheckState::Unsupported("TermService 尚未加载 termsrv.dll".into()),
+                state: CheckState::Unsupported(Unsupported::ModuleNotLoaded),
             })
         }
         Err(e) => {
             return Ok(Check {
                 total: plan.ops.len(),
-                state: CheckState::Unsupported(format!(
+                state: CheckState::Unsupported(Unsupported::Other(format!(
                     "读取 TermService 模块失败：{}",
                     e.message()
-                )),
+                ))),
             })
         }
     };
     if !proc::same_path(&module.path, &host.module.path) {
         return Ok(Check {
             total: plan.ops.len(),
-            state: CheckState::Unsupported(format!(
+            state: CheckState::Unsupported(Unsupported::Other(format!(
                 "进程里的 termsrv.dll 不是 System32 中的那个：{}",
                 module.path
-            )),
+            ))),
         });
     }
 
     let mem = ProcMem::open(pid)?;
+    if let Err(e) = crate::apply::verify_memory_image(&mem, module.base, host) {
+        return Ok(Check {
+            total: plan.ops.len(),
+            state: CheckState::Unsupported(Unsupported::Other(e.message().to_string())),
+        });
+    }
     let mut applied = 0usize;
     for (i, op) in plan.ops.iter().enumerate() {
         let addr = module.base + op.rva() as u64;

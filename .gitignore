@@ -3,3 +3,9 @@
 plan.json
 *.log
 .trae/
+.screenshots/
+dist/
+*.zip
+*.exe
+*.pdb
+*.rdpmulti-new

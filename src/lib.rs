@@ -6,6 +6,7 @@
 //! 安全契约：只写运行中 `termsrv.dll` 的内存，不落盘、不改注册表；任何校验不通过即整次拒绝。
 
 pub mod apply;
+pub(crate) mod atomic;
 pub mod check;
 pub mod cli;
 pub mod console;
@@ -126,7 +127,7 @@ fn run_check(inv: &Invocation, host: &HostProfile) -> AppResult<bool> {
         CheckState::Applied => ("✓ 可用".to_string(), true),
         CheckState::NotApplied => ("✗ 未应用（运行 rdpmulti apply）".to_string(), false),
         CheckState::Partial(n) => (format!("✗ 只有 {n}/{} 项生效", chk.total), false),
-        CheckState::Unsupported(m) => (format!("✗ {m}"), false),
+        CheckState::Unsupported(m) => (format!("✗ {}", m.message()), false),
     };
 
     emit(&Report {

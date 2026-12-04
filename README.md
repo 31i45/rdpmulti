@@ -17,7 +17,7 @@ Download `rdpmulti.exe` from [Releases](https://github.com/31i45/rdpmulti/releas
 - One-click enable: locate, deploy, apply as SYSTEM and verify.
 - Remote account: create a password-protected test account, add it to Remote Desktop Users, enable RDP and firewall rules; clean up and restore later.
 - Operation log and details for every step, with readable failure reasons.
-- Native Windows 11 look: standard window, DWM rounded corners and dark-mode support, Direct2D/DirectWrite rendering, no WebView and no runtime dependencies.
+- Native Windows 11 look: standard window, DWM rounded corners and dark-mode support, Direct2D/DirectWrite rendering, no WebView and no external runtime dependencies.
 
 > The executable is currently unsigned, so SmartScreen may show an "Unknown publisher" prompt. This is normal for unsigned software; only download from this project's Releases and verify the SHA-256 listed there.
 
@@ -25,7 +25,7 @@ Download `rdpmulti.exe` from [Releases](https://github.com/31i45/rdpmulti/releas
 
 - The project is open source; every behavior can be checked in the code.
 - **No auto-update, no telemetry, no background network access.**
-- Only "One-click enable" may contact Microsoft's symbol server (`msdl.microsoft.com`) to download the PDB matching the local `termsrv.dll`; all other operations use no network.
+- Only "One-click enable" or CLI `resolve` may contact Microsoft's symbol server (`msdl.microsoft.com`) when no valid plan exists, to download the PDB matching the local `termsrv.dll`; check and apply use no network.
 - The GUI does not call, generate or replace any PowerShell script, so there is no "silently swapped script" step.
 
 ## Before you start
@@ -51,7 +51,7 @@ Download `rdpmulti.exe` from [Releases](https://github.com/31i45/rdpmulti/releas
 | Tested | Windows 11 Enterprise 26300.9974 / `termsrv.dll` 10.0.26100.9949 |
 | Not covered | Windows 10 (explicitly refused as out of support), Windows Server, ARM64/x86 |
 | Privileges | GUI runs as administrator; `apply` runs from the SYSTEM boot task |
-| Network | Only one-click enable may contact the Microsoft symbol server; check/apply use no network |
+| Network | Only one-click enable or `resolve` may contact the Microsoft symbol server when no valid plan exists; check/apply use no network |
 | Version handling | Detects the local build, architecture and edition at runtime; locates patch sites via the local PDB, falls back to feature scanning, refuses when neither can confirm |
 
 ## How it works
@@ -123,7 +123,7 @@ Both console and the new `rdp-tcp#N` should be "Active". That confirms multi-acc
 
 - After testing, click "Clean up environment": sign out the test account's sessions, delete its profile and account, remove group membership added by this tool, delete the self-created firewall rules, restore the RDP switch, and remove the state file. Only accounts still carrying this tool's comment are deleted; pre-existing accounts are preserved.
 - If the app is running inside an RDP session, cleanup restores the switch but does not stop TermService, so it cannot disconnect you.
-- To remove the program, clean up first, then click "Uninstall". Uninstall is blocked while a state file still records unrestored changes. It removes the SYSTEM boot task, executable and plan; other files you placed in the install directory are kept and a non-empty directory is not force-deleted.
+- To remove the program, clean up first, then click "Uninstall". Uninstall is blocked while a state file still records unrestored changes. It removes the SYSTEM boot task, executable, plan, and the symbol cache, staging plan and last apply error under `%ProgramData%\rdpmulti`; other files you placed in the install directory are kept and a non-empty directory is not force-deleted.
 - Windows security audit logs are not deleted; that is system behavior and the program does not attempt to tamper with it.
 
 ### About the boot task
@@ -206,20 +206,20 @@ Sample `check` output (messages are in Chinese):
 ## Uninstall and restore
 
 1. Click "Clean up environment" (if you created a test account) to restore the account, profile, group membership, RDP switch and firewall rules.
-2. Click "Uninstall" to remove the SYSTEM boot task, executable and plan. A non-empty install directory is kept.
+2. Click "Uninstall" to remove the SYSTEM boot task, executable, plan, and the symbol cache, staging plan and last apply error under `%ProgramData%\rdpmulti`. A non-empty install directory is kept.
 3. To drop the in-memory patch immediately, run `Restart-Service TermService`.
 
-Uninstall removes only this program's executable, plan and boot task; other files are left intact.
+Uninstall removes only this program's executable, plan, boot task, cache and staging data; other files are left intact.
 
-`C:\ProgramData\rdpmulti\sym\termsrv.pdb` is the symbol cache (about 1.8 MB); delete it manually if you no longer need it.
+`C:\ProgramData\rdpmulti\sym\termsrv.pdb` is the symbol cache (about 1.8 MB); it is removed by uninstall and can also be deleted manually at any time.
 
 ## Build from source
 
-Rust 1.80 or newer is required. Prebuilt packages are available on [Releases](https://github.com/31i45/rdpmulti/releases); build only if you prefer to compile yourself.
+Rust 1.82 or newer is required. Prebuilt packages are available on [Releases](https://github.com/31i45/rdpmulti/releases); build only if you prefer to compile yourself.
 
 ```powershell
-cargo build --release     # target\release\rdpmulti.exe, single file, no runtime dependencies
-cargo test                # 42 unit tests
+cargo build --release     # target\release\rdpmulti.exe, single file, static CRT, no external runtime dependencies
+cargo test                # 47 unit tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```

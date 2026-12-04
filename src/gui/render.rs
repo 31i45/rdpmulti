@@ -17,7 +17,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 
@@ -31,7 +32,6 @@ struct Formats {
     section: IDWriteTextFormat,
     label: IDWriteTextFormat,
     value: IDWriteTextFormat,
-    body: IDWriteTextFormat,
     body_wrap: IDWriteTextFormat,
     button: IDWriteTextFormat,
     caption: IDWriteTextFormat,
@@ -46,6 +46,8 @@ pub(crate) struct Renderer {
     formats: Option<Formats>,
     size: (u32, u32),
     dpi: f32,
+    /// 纯色画刷与渲染目标绑定，按颜色缓存，目标重建时整体丢弃。
+    brushes: std::cell::RefCell<std::collections::HashMap<[u32; 4], ID2D1SolidColorBrush>>,
 }
 
 impl Renderer {
@@ -65,6 +67,7 @@ impl Renderer {
             formats,
             size: (0, 0),
             dpi: 0.0,
+            brushes: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
     }
 
@@ -104,10 +107,14 @@ impl Renderer {
         match unsafe { d2d.CreateHwndRenderTarget(&props, &hwnd_props) } {
             Ok(t) => {
                 self.target = Some(t);
+                self.brushes.get_mut().clear();
                 self.size = (w, h);
                 self.dpi = dpi;
             }
-            Err(_) => self.target = None,
+            Err(_) => {
+                self.target = None;
+                self.brushes.get_mut().clear();
+            }
         }
     }
 
@@ -124,21 +131,24 @@ impl Renderer {
             t.Clear(Some(&color_f(app.theme.bg)));
         }
 
-        let l = layout::main(w, h);
+        let mut l = layout::main(w, h);
+        l.shift_content(app.main_scroll);
         self.draw_header(app, &l);
         self.draw_status_card(app, &l);
         self.draw_actions(app, &l);
         self.draw_account_card(app, &l);
         self.draw_deploy_card(app, &l);
-        self.draw_footer(app, &l, w, h);
+        self.draw_main_scrollbar(app, w, h);
+        self.draw_footer(app, &l);
         self.draw_busy(app, w, h);
-        self.draw_toast(app, w, h);
         if app.modal.is_some() {
             self.draw_modal(app, w, h);
         }
+        self.draw_toast(app, w, h);
 
         if unsafe { t.EndDraw(None, None) }.is_err() {
             self.target = None;
+            self.brushes.get_mut().clear();
         }
     }
 
@@ -146,9 +156,33 @@ impl Renderer {
         self.formats.as_ref()
     }
 
+    /// 文本在给定宽度下、视口高度之外多出的像素数，用于把滚动量夹紧到末尾。
+    pub(crate) fn scroll_max(&self, text: &str, width: f32, height: f32) -> f32 {
+        (self.text_height(text, width) - height).max(0.0)
+    }
+
+    fn text_height(&self, text: &str, width: f32) -> f32 {
+        let (Some(dw), Some(f)) = (&self.dwrite, &self.formats) else {
+            return 0.0;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout =
+            unsafe { dw.CreateTextLayout(&wide, &f.body_wrap, width.max(1.0), 1_000_000.0) };
+        let Ok(layout) = layout else { return 0.0 };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+            return 0.0;
+        }
+        metrics.height
+    }
+
     fn brush(&self, color: Color) -> Option<ID2D1SolidColorBrush> {
+        let key = color.0.map(f32::to_bits);
+        if let Some(b) = self.brushes.borrow().get(&key) {
+            return Some(b.clone());
+        }
         let t = self.target.as_ref()?;
-        unsafe {
+        let brush = unsafe {
             t.CreateSolidColorBrush(
                 &color_f(color),
                 Some(&D2D1_BRUSH_PROPERTIES {
@@ -156,8 +190,10 @@ impl Renderer {
                     transform: Default::default(),
                 }),
             )
-            .ok()
-        }
+            .ok()?
+        };
+        self.brushes.borrow_mut().insert(key, brush.clone());
+        Some(brush)
     }
 
     fn fill(&self, rt: Rt, color: Color, radius: f32) {
@@ -222,7 +258,7 @@ impl Renderer {
             left: clip.x,
             top: clip.y - scroll,
             right: clip.right(),
-            bottom: clip.y - scroll + 10_000.0,
+            bottom: clip.y - scroll + 1_000_000.0,
         };
         unsafe {
             t.PushAxisAlignedClip(
@@ -506,7 +542,7 @@ impl Renderer {
         );
     }
 
-    fn draw_footer(&self, app: &App, l: &layout::MainLayout, w: f32, _h: f32) {
+    fn draw_footer(&self, app: &App, l: &layout::MainLayout) {
         let Some(f) = self.fmt() else { return };
         let text = if let Some(b) = &app.busy {
             format!("正在执行：{} · {}", b.label, b.step)
@@ -539,7 +575,30 @@ impl Renderer {
             app.theme.muted
         };
         self.text("操作记录", l.log, &f.caption, log_color);
-        let _ = w;
+    }
+
+    fn draw_main_scrollbar(&self, app: &App, w: f32, h: f32) {
+        let l = layout::main(w, h);
+        let max = l.content_scroll_max();
+        if max <= 0.5 {
+            return;
+        }
+        let track_y = 70.0;
+        let track_h = (l.footer.y - track_y - 8.0).max(0.0);
+        if track_h < 24.0 {
+            return;
+        }
+        let x = w - 8.0;
+        self.fill(Rt::new(x, track_y, 3.0, track_h), app.theme.border, 1.5);
+        let view = track_h / (track_h + max);
+        let thumb_h = (track_h * view).clamp(28.0, track_h);
+        let progress = (app.main_scroll / max).clamp(0.0, 1.0);
+        let thumb_y = track_y + progress * (track_h - thumb_h);
+        self.fill(
+            Rt::new(x - 1.0, thumb_y, 5.0, thumb_h),
+            app.theme.muted,
+            2.5,
+        );
     }
 
     fn draw_busy(&self, app: &App, w: f32, h: f32) {
@@ -554,17 +613,16 @@ impl Renderer {
 
     fn draw_toast(&self, app: &App, w: f32, h: f32) {
         let Some(toast) = &app.toast else { return };
+        // 弹窗有自己的信息层级，避免 toast 覆盖弹窗按钮造成误点。
+        if app.modal.is_some() {
+            return;
+        }
         if std::time::Instant::now() >= toast.until {
             return;
         }
         let Some(f) = self.fmt() else { return };
         let max_w = (w - 96.0).clamp(260.0, 560.0);
-        let per_line = ((max_w - 40.0) / 7.0).max(10.0);
-        let mut lines = 0usize;
-        for line in toast.text.lines() {
-            lines += ((line.chars().count() as f32 / per_line).ceil() as usize).max(1);
-        }
-        let th = (lines as f32 * 19.0 + 26.0).clamp(54.0, 200.0);
+        let th = (self.text_height(&toast.text, max_w - 38.0) + 20.0).clamp(54.0, 200.0);
         let rt = Rt::new((w - max_w) / 2.0, (h - th - 34.0).max(8.0), max_w, th);
         // 与主界面、弹窗一致：浅色/深色卡片 + 边框 + 左侧状态色条。
         self.fill(rt, app.theme.border, 12.0);
@@ -582,12 +640,44 @@ impl Renderer {
         self.text(
             &toast.text,
             Rt::new(rt.x + 24.0, rt.y + 10.0, max_w - 38.0, th - 20.0),
-            &f.body,
+            &f.body_wrap,
             if toast.error {
                 app.theme.danger
             } else {
                 app.theme.text
             },
+        );
+    }
+
+    /// 内容超出视口时在卡片右侧画一个细滚动条，提示还有内容。
+    fn draw_modal_scrollbar(&self, app: &App, card: Rt, body: Rt, modal: &Modal) {
+        let log_text;
+        let (text, scroll) = match modal {
+            Modal::Consent { scroll, .. } => (super::DISCLAIMER, *scroll),
+            Modal::Details { text, scroll, .. } => (text.as_str(), *scroll),
+            Modal::Message { body, scroll, .. } => (body.as_str(), *scroll),
+            Modal::Confirm { body, scroll, .. } => (body.as_str(), *scroll),
+            Modal::Log { scroll } => {
+                log_text = if app.log.is_empty() {
+                    "本次运行还没有操作记录。".to_string()
+                } else {
+                    app.log.join("\n")
+                };
+                (log_text.as_str(), *scroll)
+            }
+            Modal::Account { .. } => return,
+        };
+        let max = self.scroll_max(text, body.w, body.h);
+        if max <= 0.0 || body.h <= 8.0 {
+            return;
+        }
+        let track = Rt::new(card.right() - 14.0, body.y + 2.0, 3.0, body.h - 4.0);
+        let thumb_h = (track.h * body.h / (body.h + max)).max(24.0).min(track.h);
+        let y = track.y + (scroll / max).clamp(0.0, 1.0) * (track.h - thumb_h);
+        self.fill(
+            Rt::new(track.x, y, 3.0, thumb_h),
+            app.theme.muted.with_alpha(0.5),
+            1.5,
         );
     }
 
@@ -609,13 +699,18 @@ impl Renderer {
         self.text(title, l.title, &f.section, app.theme.text);
 
         match modal {
-            Modal::Message { body, error, .. } => {
+            Modal::Message {
+                body,
+                error,
+                scroll,
+                ..
+            } => {
                 let color = if *error {
                     app.theme.danger
                 } else {
                     app.theme.text
                 };
-                self.text_scrolled(body, l.body, 0.0, &f.body_wrap, color);
+                self.text_scrolled(body, l.body, *scroll, &f.body_wrap, color);
             }
             Modal::Consent { scroll, .. } => {
                 self.text_scrolled(
@@ -626,8 +721,8 @@ impl Renderer {
                     app.theme.text,
                 );
             }
-            Modal::Confirm { body, .. } => {
-                self.text_scrolled(body, l.body, 0.0, &f.body_wrap, app.theme.text);
+            Modal::Confirm { body, scroll, .. } => {
+                self.text_scrolled(body, l.body, *scroll, &f.body_wrap, app.theme.text);
             }
             Modal::Details { text, scroll, .. } => {
                 self.text_scrolled(text, l.body, *scroll, &f.body_wrap, app.theme.text);
@@ -647,6 +742,7 @@ impl Renderer {
                 focus,
                 error,
                 existing,
+                ours,
             } => {
                 self.text("账户名", l.label_name, &f.caption, app.theme.muted);
                 self.field(
@@ -657,8 +753,10 @@ impl Renderer {
                     &app.theme,
                     &f.field,
                 );
-                let password_label = if *existing {
+                let password_label = if *existing && *ours {
                     "新密码（留空则保持不变）"
+                } else if *existing {
+                    "密码（既有账户不可修改）"
                 } else {
                     "密码"
                 };
@@ -687,8 +785,10 @@ impl Renderer {
                 );
                 let hint = if let Some(e) = error {
                     e.as_str()
-                } else if *existing {
+                } else if *existing && *ours {
                     "账户已存在，将直接使用。填写新密码可重置，留空则保持不变。"
+                } else if *existing {
+                    "账户已存在且不是本工具创建的，将只加入远程桌面用户组，不修改其密码。"
                 } else {
                     "密码需满足本机密码策略；账户仅用于远程桌面测试。"
                 };
@@ -697,9 +797,17 @@ impl Renderer {
                 } else {
                     app.theme.muted
                 };
-                self.text(hint, l.hint, &f.body_wrap, color);
+                // 极矮工作区只给提示留一行；用不换行的 caption 保证不会压到按钮。
+                let hint_fmt = if l.account_tiny {
+                    &f.caption
+                } else {
+                    &f.body_wrap
+                };
+                self.text(hint, l.hint, hint_fmt, color);
             }
         }
+
+        self.draw_modal_scrollbar(app, l.card, l.body, modal);
 
         let primary_hover = app.hover == Some(Click::ModalPrimary);
         let primary_pressed = app.pressed == Some(Click::ModalPrimary);
@@ -750,11 +858,7 @@ impl Renderer {
             theme.text
         };
         let inner = Rt::new(rt.x + 12.0, rt.y, rt.w - 24.0, rt.h);
-        if shown.is_empty() && !focused {
-            self.text("", inner, fmt, color);
-        } else {
-            self.text(&shown, inner, fmt, color);
-        }
+        self.text(&shown, inner, fmt, color);
         if focused {
             let x = rt.x + 12.0 + (shown.chars().count() as f32 * 7.6).min(rt.w - 28.0);
             self.fill(
@@ -833,13 +937,6 @@ fn make_formats(dw: &IDWriteFactory) -> Option<Formats> {
             13.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            DWRITE_WORD_WRAPPING_NO_WRAP,
-        )?,
-        body: f(
-            13.0,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             DWRITE_WORD_WRAPPING_NO_WRAP,
         )?,
