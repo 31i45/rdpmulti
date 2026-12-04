@@ -89,7 +89,7 @@ Double-click `rdpmulti.exe` and choose "Yes" in the UAC prompt. The window reads
 Click "Prepare remote account" and enter an account name and password (default name `rdp_test`). The program will:
 
 - Create a local account (up to 20 characters, Unicode allowed) and add it to Remote Desktop Users (by SID, so localized group names do not matter).
-- Enable Remote Desktop (`fDenyTSConnections=0`) and create `rdpmulti-RDP-TCP/UDP-<port>` firewall rules for the actual RDP port (Domain/Private profiles only, never Public); built-in rules are left untouched.
+- Enable Remote Desktop (`fDenyTSConnections=0`) and create `rdpmulti-RDP-TCP/UDP-<port>` firewall rules for the actual RDP port (all profiles, matching the built-in RDP rule); built-in rules are left untouched.
 - Start or restart TermService if necessary.
 - Record the original switches in `%ProgramData%\rdpmulti\prepare-state.json` so cleanup can restore them precisely.
 - Show the connectable `IP:port`. Connect from **another device**, not from localhost.

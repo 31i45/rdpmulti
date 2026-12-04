@@ -200,7 +200,7 @@ fn ensure_custom_firewall_rule(
     let mut created = false;
     match existing {
         Some(true) => {
-            if let Err(e) = sys::set_firewall_rule_profile(&name, "domain,private") {
+            if let Err(e) = sys::set_firewall_rule_profile(&name, "any") {
                 if required {
                     return Err(e);
                 }
@@ -208,7 +208,7 @@ fn ensure_custom_firewall_rule(
             }
         }
         Some(false) => {
-            if let Err(e) = sys::set_firewall_rule_profile(&name, "domain,private") {
+            if let Err(e) = sys::set_firewall_rule_profile(&name, "any") {
                 if required {
                     return Err(e);
                 }

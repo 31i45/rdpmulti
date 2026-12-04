@@ -89,7 +89,7 @@
 点击「准备远程账户」，输入账户名和密码（默认账户名 `rdp_test`）。确认后程序会：
 
 - 创建本地账户并加入 Remote Desktop Users（按 SID，避免系统语言差异）。账户名最多 20 个字符，支持中文。
-- 开启远程桌面（`fDenyTSConnections=0`），并按实际 RDP 端口创建 `rdpmulti-RDP-TCP/UDP-<端口>` 防火墙规则（仅域/专用网络，不在公用网络放通）；不改系统自带规则。
+- 开启远程桌面（`fDenyTSConnections=0`），并按实际 RDP 端口创建 `rdpmulti-RDP-TCP/UDP-<端口>` 防火墙规则（所有网络配置文件，与系统自带 RDP 规则一致）；不改系统自带规则。
 - 必要时启动或重启 TermService。
 - 记录首次开关状态到 `%ProgramData%\rdpmulti\prepare-state.json`，供清理时精确还原。
 - 显示可连接的 `IP:端口`。请从**另一台设备**连接，不要用 localhost。

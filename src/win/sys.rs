@@ -787,8 +787,8 @@ pub fn create_firewall_rule(name: &str, port: u16, protocol: &str) -> Result<(),
         &name_arg,
         "dir=in",
         "action=allow",
-        // 与 Windows 默认 RDP 规则保持一致，不把远程桌面暴露到“公用网络”。
-        "profile=domain,private",
+        // 与系统自带 RDP 规则一致（Profile=Any）；旧脚本也是启用 Any 配置文件的规则。
+        "profile=any",
         &proto_arg,
         &port_arg,
     ])
@@ -950,21 +950,26 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
-    let status = std::process::Command::new(icacls)
+    let out = std::process::Command::new(icacls)
         .arg(dir)
         .arg("/inheritance:r")
         .arg("/grant:r")
-        .arg("/T")
         .arg("*S-1-5-18:(OI)(CI)F")
         .arg("*S-1-5-32-544:(OI)(CI)F")
         .arg("*S-1-5-32-545:(OI)(CI)RX")
+        .arg("/T")
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
+        .output()
         .map_err(|e| format!("调用 icacls 失败：{e}"))?;
-    if !status.success() {
+    if !out.status.success() {
+        let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if text.is_empty() {
+            text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
         return Err(format!(
-            "收紧目录 ACL 失败（icacls 退出码 {:?}）",
-            status.code()
+            "收紧目录 ACL 失败（icacls 退出码 {:?}）：{}；{text}",
+            out.status.code(),
+            dir.display()
         ));
     }
     Ok(())

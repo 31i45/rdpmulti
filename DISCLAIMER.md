@@ -20,7 +20,7 @@
 
 「一键启用」/「安装」：
 
-- 会确保 `fDenyTSConnections=0`，并按实际端口创建/启用 `rdpmulti-RDP-*` 防火墙规则（仅域/专用网络），必要时重启 `TermService`；首次状态会记录到状态文件，供「清理环境」还原
+- 会确保 `fDenyTSConnections=0`，并按实际端口创建/启用 `rdpmulti-RDP-*` 防火墙规则（所有网络配置文件），必要时重启 `TermService`；首次状态会记录到状态文件，供「清理环境」还原
 - 创建目录 `C:\Program Files\rdpmulti` 并写入程序与计划文件
 - 修改该目录的 ACL
 - 注销/注册名为 `rdpmulti` 的计划任务（SYSTEM 身份，开机延迟 30 秒执行）
