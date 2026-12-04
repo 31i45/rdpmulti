@@ -709,6 +709,18 @@ pub fn remove_dir_force(path: &Path, restore_user: Option<&str>) -> Result<(), S
         }
     }
     if path.exists() {
+        // 最后交给系统 rd；它删除 junction 本身而不是递归目标。
+        let cmd = system32_path("cmd.exe");
+        let _ = run_limited(
+            {
+                let mut c = std::process::Command::new(cmd);
+                c.args(["/C", "rd", "/s", "/q"]).arg(path);
+                c
+            },
+            Duration::from_secs(60),
+        );
+    }
+    if path.exists() {
         // 删除失败时把账户的访问权还回去，避免目录留下却无法再次登录。
         if let Some(user) = restore_user {
             let _ = run_limited(
