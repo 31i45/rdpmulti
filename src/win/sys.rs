@@ -846,12 +846,15 @@ pub fn delete_firewall_rule(name: &str) -> Result<(), String> {
 
 pub fn local_ipv4_addresses() -> Vec<String> {
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size = 0u32;
     unsafe {
         GetAdaptersAddresses(AF_INET.0 as u32, flags, None, None, &mut size);
@@ -872,11 +875,22 @@ pub fn local_ipv4_addresses() -> Vec<String> {
     if rc != 0 {
         return Vec::new();
     }
-    let mut out: Vec<(u32, String)> = Vec::new();
+    let mut out: Vec<(bool, u32, String)> = Vec::new();
     let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     unsafe {
         while !cur.is_null() {
-            // 路由 metric 越小越优先；这样物理网卡通常排在 VMware/Hyper-V/WSL 虚拟网卡前面。
+            // 有默认网关的网卡通常是真正在上网的 Wi-Fi/以太网；
+            // 同时再按 metric 排序，避免 VMware/Hyper-V/WSL 的 host-only 地址排在前面。
+            let mut gateway = (*cur).FirstGatewayAddress;
+            let mut has_gateway = false;
+            while !gateway.is_null() {
+                let sa = (*gateway).Address.lpSockaddr;
+                if !sa.is_null() && (*sa).sa_family.0 == AF_INET.0 {
+                    has_gateway = true;
+                    break;
+                }
+                gateway = (*gateway).Next;
+            }
             let metric = (*cur).Ipv4Metric;
             let mut ua = (*cur).FirstUnicastAddress;
             while !ua.is_null() {
@@ -885,7 +899,7 @@ pub fn local_ipv4_addresses() -> Vec<String> {
                     let sin = &*(sa as *const SOCKADDR_IN);
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
                     if !ip.is_loopback() && !ip.is_link_local() {
-                        out.push((metric, ip.to_string()));
+                        out.push((has_gateway, metric, ip.to_string()));
                     }
                 }
                 ua = (*ua).Next;
@@ -893,9 +907,16 @@ pub fn local_ipv4_addresses() -> Vec<String> {
             cur = (*cur).Next;
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    out.dedup_by(|a, b| a.1 == b.1);
-    out.into_iter().map(|(_, ip)| ip).collect()
+    out.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut seen = std::collections::HashSet::new();
+    out.into_iter()
+        .filter(|(_, _, ip)| seen.insert(ip.clone()))
+        .map(|(_, _, ip)| ip)
+        .collect()
 }
 
 pub fn hostname() -> String {
@@ -988,6 +1009,7 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
         dir.as_os_str(),
         std::ffi::OsStr::new("/reset"),
         std::ffi::OsStr::new("/T"),
+        std::ffi::OsStr::new("/L"),
     ];
     run(&reset_args)?;
 
@@ -1011,6 +1033,7 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
         std::ffi::OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
         std::ffi::OsStr::new("*S-1-5-32-545:(OI)(CI)RX"),
         std::ffi::OsStr::new("/T"),
+        std::ffi::OsStr::new("/L"),
     ];
     run(&inherit_args)?;
 
@@ -1021,6 +1044,7 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
         std::ffi::OsStr::new("*S-1-5-32-544:F"),
         std::ffi::OsStr::new("*S-1-5-32-545:RX"),
         std::ffi::OsStr::new("/T"),
+        std::ffi::OsStr::new("/L"),
     ];
     run(&file_args)
 }

@@ -412,15 +412,23 @@ impl Renderer {
                 app.theme.muted,
             );
         } else {
+            // 宽窗口允许地址换行，窄窗口也至少显示完整的一行；不能再用“等 N 个地址”省略。
+            let (target_h, account_gap, target_fmt) = if l.compact {
+                (22.0, 52.0, &f.caption)
+            } else {
+                (38.0, 68.0, &f.body_wrap)
+            };
+            // 用按钮左侧的实际空白作为文本宽度，避免窄窗口下地址被裁切。
+            let target_w = (l.prepare.x - 12.0) - (l.account.x + 20.0);
             self.text(
                 &format!("连接：{}", app.status.targets),
                 Rt::new(
                     l.account.x + 20.0,
                     account_text_y + 30.0,
-                    l.account.w - 340.0,
-                    22.0,
+                    target_w,
+                    target_h,
                 ),
-                &f.subtitle,
+                target_fmt,
                 app.theme.accent,
             );
             if !app.status.account.is_empty() {
@@ -428,7 +436,7 @@ impl Renderer {
                     &format!("账户：{}", app.status.account),
                     Rt::new(
                         l.account.x + 20.0,
-                        account_text_y + 52.0,
+                        account_text_y + account_gap,
                         l.account.w - 340.0,
                         20.0,
                     ),

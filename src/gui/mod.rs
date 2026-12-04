@@ -1318,12 +1318,9 @@ fn build_status() -> Status {
             s.account = name;
         }
         let targets = env::connection_targets();
-        if let Some(first) = targets.first() {
-            s.targets = if targets.len() > 1 {
-                format!("{first} 等 {} 个地址", targets.len())
-            } else {
-                first.clone()
-            };
+        if !targets.is_empty() {
+            // 主界面必须能直接看到全部地址（手机热点/虚拟网卡并存时尤其重要）。
+            s.targets = targets.join(" 或 ");
         }
     }
     match HostProfile::detect() {
