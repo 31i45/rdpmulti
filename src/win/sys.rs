@@ -525,8 +525,8 @@ pub fn remove_from_group(group: &str, user: &str) -> Result<(), String> {
             1,
         )
     };
-    // 1378 = 不是组成员；视作已还原。
-    if rc != NERR_Success && rc != 1378 {
+    // 1377 = 不是组成员（已还原）；1378 = 已是组成员。两者都视为幂等成功。
+    if rc != NERR_Success && rc != 1377 && rc != 1378 {
         return Err(format!("将 {user} 移出 {group} 失败（NetAPI 错误 {rc}）"));
     }
     Ok(())
@@ -538,7 +538,12 @@ pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let group_w = wide(group);
-    let want = account_sid_string(user)?;
+    let want = match account_sid_string(user) {
+        Ok(sid) => sid,
+        // 1332 = 查询与 SID 之间账户被删除；此时不可能是组成员。
+        Err(e) if e.contains("1332") => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let mut buf: *mut u8 = null_mut();
     let mut read = 0u32;
     let mut total = 0u32;
