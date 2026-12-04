@@ -4,9 +4,11 @@
 
 Allow multiple accounts to connect over Remote Desktop to a single Windows 11 machine at the same time, while the local console session stays alive. The patch is written only into the memory of the running `termsrv.dll`: no files on disk, no registry changes, no services or drivers, and a failed attempt leaves nothing behind.
 
-![Remote desktop on a phone: the Start menu shows the rdp_test account](docs/mobile-rdp.jpg)
+![rdpmulti main window: all six status rows are green and the button reads "Enabled"](docs/images/gui-main.png)
 
-> Design notes are in [implementation-plan.md](docs/implementation-plan.md) (Chinese). Read [DISCLAIMER.md](DISCLAIMER.md) before use. GUI and CLI output are currently in Chinese.
+The window is the whole workflow: live status, one-click enable, check, details, remote account preparation and cleanup, install and uninstall.
+
+> Design and implementation notes are in [implementation-plan.md](docs/implementation-plan.md) (Chinese). Read [DISCLAIMER.md](DISCLAIMER.md) before use. GUI and CLI output are currently in Chinese.
 
 ## GUI (recommended)
 
@@ -118,6 +120,12 @@ qwinsta
 ```
 
 Both console and the new `rdp-tcp#N` should be "Active". That confirms multi-account concurrency and console preservation.
+
+![qwinsta output: console session 31i45 and rdp-tcp#0 session rdp_test are both Active](docs/images/dual-session.png)
+
+The screenshot above is the acceptance run on Windows 11 Enterprise 26300.9974: after a reboot, without opening rdpmulti first, the console was signed in as `31i45`, then a phone connected as `rdp_test` over port 33389. `console` and `rdp-tcp#0` are both `Active`.
+
+![Remote desktop on a phone: the Start menu shows the rdp_test account](docs/mobile-rdp.jpg)
 
 ### 6. Cleanup and uninstall
 
@@ -240,6 +248,15 @@ src/bin/disas.rs     Dev tool: disassemble and verify patch sites
 - The patch must be re-applied after every TermService start; the boot task compensates, with a window of up to 30 seconds.
 - Patch sites are determined dynamically from the **local binary and its symbols**, not from a hardcoded version table: symbols first, feature scanning as fallback, refusal when neither confirms.
 - The Windows App on phones cannot show the remote IME candidate window; enable the touch keyboard or use a physical keyboard.
+
+## Roadmap and open tasks
+
+These are intentions, not commitments; the current release is fully usable without them.
+
+- **Code signing (planned).** The executable is unsigned, so SmartScreen may show "Unknown publisher". An OV/EV Authenticode certificate requires identity verification and a recurring fee. Once one is available, the release workflow will sign `rdpmulti.exe` and timestamp it, and the signer identity will be documented here. Until then, download only from Releases and verify the published SHA-256.
+- **English UI (planned).** GUI and CLI messages are Chinese today; an English translation is a separate, self-contained change.
+- **Automated end-to-end check (planned).** A Windows 11 VM test that reboots, connects a second account and asserts `qwinsta` shows two Active sessions.
+- **Keeping up with Windows updates (ongoing).** Patch sites are located from the local binary at runtime. A build that cannot be confirmed is refused safely; reports with the `termsrv.dll` version are welcome.
 
 ## License
 
