@@ -1630,6 +1630,10 @@ fn build_status() -> Status {
 
             if preview_mode() {
                 s.patch = "预览模式（未读取内存）".into();
+            } else if !crate::win::installed_exe().is_file() {
+                // 未安装时不存在可信计划，不要把 staging 路径当成错误展示。
+                s.patch = "待一键启用".into();
+                s.patch_pending = true;
             } else {
                 match check::run(&host, plan.as_ref(), &plan_path) {
                     Ok(c) => match c.state {

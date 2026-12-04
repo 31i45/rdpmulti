@@ -219,7 +219,7 @@ Rust 1.82 or newer is required. Prebuilt packages are available on [Releases](ht
 
 ```powershell
 cargo build --release     # target\release\rdpmulti.exe, single file, static CRT, no external runtime dependencies
-cargo test                # 47 unit tests
+cargo test                # 48 unit tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```

@@ -828,13 +828,18 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         if sys::user_has_sessions(&name) {
             leftovers.push("仍有会话残留".into());
         }
-        match sys::remote_desktop_group() {
-            Ok(group) => match sys::is_group_member(&group, &name) {
-                Ok(true) => leftovers.push("仍属于 Remote Desktop Users".into()),
-                Ok(false) => {}
-                Err(e) => leftovers.push(format!("无法确认 Remote Desktop Users 成员关系：{e}")),
-            },
-            Err(e) => leftovers.push(format!("无法读取 Remote Desktop Users 组：{e}")),
+        // 账户已被删除时不存在“仍属于组”的可能，删除账户本身已移除成员关系。
+        if sys::user_exists(&name) {
+            match sys::remote_desktop_group() {
+                Ok(group) => match sys::is_group_member(&group, &name) {
+                    Ok(true) => leftovers.push("仍属于 Remote Desktop Users".into()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        leftovers.push(format!("无法确认 Remote Desktop Users 成员关系：{e}"))
+                    }
+                },
+                Err(e) => leftovers.push(format!("无法读取 Remote Desktop Users 组：{e}")),
+            }
         }
     }
 

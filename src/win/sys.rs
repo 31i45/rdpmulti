@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{LocalFree, HLOCAL, VARIANT_FALSE, VARIANT_TRUE}
 use windows::Win32::NetworkManagement::NetManagement::{
     NERR_Success, NERR_UserNotFound, NetApiBufferFree, NetLocalGroupAddMembers,
     NetLocalGroupDelMembers, NetLocalGroupGetMembers, NetUserAdd, NetUserDel, NetUserGetInfo,
-    LOCALGROUP_MEMBERS_INFO_2, LOCALGROUP_MEMBERS_INFO_3, UF_DONT_EXPIRE_PASSWD, UF_SCRIPT,
+    LOCALGROUP_MEMBERS_INFO_0, LOCALGROUP_MEMBERS_INFO_2, UF_DONT_EXPIRE_PASSWD, UF_SCRIPT,
     USER_ACCOUNT_FLAGS, USER_INFO_1, USER_PRIV_USER,
 };
 use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, INetFwRule, NetFwPolicy2};
@@ -487,17 +487,18 @@ pub fn remote_desktop_group() -> Result<String, String> {
     }
 }
 
+/// 按 SID 加入组，避免同名域账户或本机名解析差异导致加错/加不上。
 pub fn add_to_group(group: &str, user: &str) -> Result<(), String> {
-    let mut group_w = wide(group);
-    let mut user_w = wide(user);
-    let info = LOCALGROUP_MEMBERS_INFO_3 {
-        lgrmi3_domainandname: PWSTR(user_w.as_mut_ptr()),
+    let group_w = wide(group);
+    let sid_buf = account_sid(user)?;
+    let info = LOCALGROUP_MEMBERS_INFO_0 {
+        lgrmi0_sid: PSID(sid_buf.as_ptr() as *mut c_void),
     };
     let rc = unsafe {
         NetLocalGroupAddMembers(
             PCWSTR::null(),
-            PCWSTR(group_w.as_mut_ptr()),
-            3,
+            PCWSTR(group_w.as_ptr()),
+            0,
             &info as *const _ as *const u8,
             1,
         )
@@ -510,16 +511,16 @@ pub fn add_to_group(group: &str, user: &str) -> Result<(), String> {
 }
 
 pub fn remove_from_group(group: &str, user: &str) -> Result<(), String> {
-    let mut group_w = wide(group);
-    let mut user_w = wide(user);
-    let info = LOCALGROUP_MEMBERS_INFO_3 {
-        lgrmi3_domainandname: PWSTR(user_w.as_mut_ptr()),
+    let group_w = wide(group);
+    let sid_buf = account_sid(user)?;
+    let info = LOCALGROUP_MEMBERS_INFO_0 {
+        lgrmi0_sid: PSID(sid_buf.as_ptr() as *mut c_void),
     };
     let rc = unsafe {
         NetLocalGroupDelMembers(
             PCWSTR::null(),
-            PCWSTR(group_w.as_mut_ptr()),
-            3,
+            PCWSTR(group_w.as_ptr()),
+            0,
             &info as *const _ as *const u8,
             1,
         )
@@ -532,6 +533,10 @@ pub fn remove_from_group(group: &str, user: &str) -> Result<(), String> {
 }
 
 pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
+    // 账户已被删除时不可能还是组成员；查询 SID 会返回 1332，不能当成“无法确认”。
+    if !user_exists(user) {
+        return Ok(false);
+    }
     let group_w = wide(group);
     let want = account_sid_string(user)?;
     let mut buf: *mut u8 = null_mut();
@@ -549,13 +554,22 @@ pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
             None,
         )
     };
-    if rc != NERR_Success || buf.is_null() {
+    if rc != NERR_Success {
         return Err(format!("读取 {group} 成员失败（NetAPI 错误 {rc}）"));
+    }
+    if buf.is_null() || read == 0 {
+        // 空组会返回成功 + NULL 缓冲区，这是正常状态而不是错误。
+        if !buf.is_null() {
+            unsafe {
+                let _ = NetApiBufferFree(Some(buf as *const c_void));
+            }
+        }
+        return Ok(false);
     }
     let members = unsafe {
         std::slice::from_raw_parts(buf as *const LOCALGROUP_MEMBERS_INFO_2, read as usize)
     };
-    // 按 SID 比较，避免把同名域账户误判成本地测试账户，导致漏加本地账户。
+    // 按 SID 比较，避免把同名域账户误判成本地测试账户。
     let found = members
         .iter()
         .any(|m| sid_to_string(m.lgrmi2_sid).is_some_and(|sid| sid.eq_ignore_ascii_case(&want)));
@@ -565,8 +579,7 @@ pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
     Ok(found)
 }
 
-/// 账户名 → SID 字符串（S-1-5-21-...）。
-pub fn account_sid_string(name: &str) -> Result<String, String> {
+fn account_sid(name: &str) -> Result<Vec<u8>, String> {
     unsafe {
         let name_w = wide(name);
         let mut sid_len = 0u32;
@@ -586,20 +599,26 @@ pub fn account_sid_string(name: &str) -> Result<String, String> {
         }
         let mut sid_buf = vec![0u8; sid_len as usize];
         let mut domain_buf = vec![0u16; domain_len as usize];
-        let sid = PSID(sid_buf.as_mut_ptr() as *mut c_void);
         LookupAccountNameW(
             PCWSTR::null(),
             PCWSTR(name_w.as_ptr()),
-            Some(sid),
+            Some(PSID(sid_buf.as_mut_ptr() as *mut c_void)),
             &mut sid_len,
             Some(PWSTR(domain_buf.as_mut_ptr())),
             &mut domain_len,
             &mut use_type,
         )
         .map_err(|_| last_error("查询账户 SID"))?;
-
-        sid_to_string(sid).ok_or_else(|| last_error("转换 SID 字符串"))
+        sid_buf.truncate(sid_len as usize);
+        Ok(sid_buf)
     }
+}
+
+/// 账户名 → SID 字符串（S-1-5-21-...）。
+pub fn account_sid_string(name: &str) -> Result<String, String> {
+    let sid_buf = account_sid(name)?;
+    sid_to_string(PSID(sid_buf.as_ptr() as *mut c_void))
+        .ok_or_else(|| last_error("转换 SID 字符串"))
 }
 
 fn sid_to_string(sid: PSID) -> Option<String> {
@@ -1365,5 +1384,13 @@ mod tests {
     #[test]
     fn profile_path_is_under_users() {
         assert!(profile_dir("rdp_test").ends_with(r"Users\rdp_test"));
+    }
+
+    #[test]
+    fn group_queries_do_not_error_for_empty_group_or_missing_user() {
+        let user = std::env::var("USERNAME").unwrap();
+        let group = remote_desktop_group().unwrap();
+        assert!(is_group_member(&group, &user).is_ok());
+        assert!(!is_group_member(&group, "rdpmulti_no_such_user_zz").unwrap());
     }
 }

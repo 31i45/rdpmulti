@@ -34,6 +34,8 @@
 
 ### 修复
 
+- 修复 Remote Desktop Users 为空时被误判为“读取成员失败（NetAPI 0）”，导致账户未加入组、远程登录被拒的问题；加入/移出组改为按账户 SID。
+- 修复清理时账户已删除后再查询 SID 返回 1332，被误报为“无法确认组成员关系”并保留状态、阻塞卸载的问题。
 - 修复「一键启用」在远程桌面未开启、`termsrv.dll` 尚未加载时直接失败的问题：现在会先开启 RDP、放通防火墙，必要时重启 TermService 并等待模块加载，再部署与应用。
 - 修复对 `C:\ProgramData` 根目录执行 ACL 收紧的问题；状态、暂存与符号缓存现在只位于 `%ProgramData%\rdpmulti`，暂存计划改为 `%ProgramData%\rdpmulti\staging`。
 - 防火墙改为按实际 RDP 端口创建 `rdpmulti-RDP-TCP/UDP-<端口>` 规则，不再依赖本地化的系统规则名；清理时删除自建规则并容错系统规则已被删除的情况。

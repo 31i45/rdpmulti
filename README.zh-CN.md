@@ -219,7 +219,7 @@ GUI 已覆盖全部生命周期；命令行仅供高级用户、自动化或故�
 
 ```powershell
 cargo build --release     # 产物 target\release\rdpmulti.exe，单文件，静态 CRT，无外部运行库依赖
-cargo test                # 47 项单元测试
+cargo test                # 48 项单元测试
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
