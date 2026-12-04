@@ -14,6 +14,7 @@
 
 - 注册表 `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` 下的 `fDenyTSConnections`
 - 防火墙规则 `RemoteDesktop-UserMode-In-TCP` / `RemoteDesktop-UserMode-In-UDP` 的启用状态
+- 若上述系统规则不存在，会创建以 `rdpmulti-RDP-` 开头的入站放通规则，并在「清理环境」时删除
 - 创建（或登记）一个本地账户，并将其加入 `Remote Desktop Users` 组
 - 必要时启动或重启 `TermService`
 - 将首次状态写入 `C:\ProgramData\rdpmulti\prepare-state.json`，供「清理环境」还原
