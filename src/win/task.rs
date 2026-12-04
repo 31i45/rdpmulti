@@ -206,11 +206,18 @@ pub fn state_text() -> &'static str {
     match exists() {
         Ok(false) => "未注册",
         Ok(true) => match get() {
-            Ok(task) => match unsafe { task.State() } {
-                Ok(s) if s == TASK_STATE_RUNNING => "运行中",
-                Ok(_) => "已注册",
-                Err(_) => "状态未知",
-            },
+            Ok(task) => {
+                match unsafe { task.Enabled() } {
+                    Ok(v) if !v.as_bool() => return "已禁用",
+                    Err(_) => return "状态未知",
+                    _ => {}
+                }
+                match unsafe { task.State() } {
+                    Ok(s) if s == TASK_STATE_RUNNING => "运行中",
+                    Ok(_) => "已注册",
+                    Err(_) => "状态未知",
+                }
+            }
             Err(_) => "状态未知",
         },
         Err(_) => "状态未知",

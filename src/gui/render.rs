@@ -696,7 +696,11 @@ impl Renderer {
             Modal::Details { title, .. } => (title.as_str(), "关闭", None),
             Modal::Log { .. } => ("操作记录", "关闭", None),
         };
-        self.text(title, l.title, &f.section, app.theme.text);
+        let title_color = match modal {
+            Modal::Details { error: true, .. } => app.theme.danger,
+            _ => app.theme.text,
+        };
+        self.text(title, l.title, &f.section, title_color);
 
         match modal {
             Modal::Message {

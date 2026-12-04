@@ -137,6 +137,7 @@ pub(crate) enum Modal {
         title: String,
         text: String,
         scroll: f32,
+        error: bool,
     },
     Log {
         scroll: f32,
@@ -209,11 +210,14 @@ pub(crate) struct Status {
     pub task: String,
     pub account: String,
     pub targets: String,
+    pub ready: bool,
 }
 
 impl Status {
     fn pill(&self, theme: &Theme) -> (String, Color) {
-        if !self.capable {
+        if !self.ready {
+            ("检测中".into(), theme.muted)
+        } else if !self.capable {
             ("不可用".into(), theme.danger)
         } else if self.patch_ok {
             ("已启用".into(), theme.success)
@@ -828,6 +832,7 @@ impl App {
                     title: title.into(),
                     text,
                     scroll: 0.0,
+                    error: true,
                 });
             } else {
                 self.show_message(title, &text, true);
@@ -838,6 +843,7 @@ impl App {
                 title: title.into(),
                 text,
                 scroll: 0.0,
+                error: false,
             });
         } else {
             self.toast(text, false);
@@ -1232,6 +1238,7 @@ impl App {
                     title: "当前状态详情".into(),
                     text: install::details_text(),
                     scroll: 0.0,
+                    error: false,
                 });
             }
             Click::Prepare => {
@@ -1360,6 +1367,7 @@ impl App {
                     title: "免责声明".into(),
                     text: DISCLAIMER.to_string(),
                     scroll: 0.0,
+                    error: false,
                 });
             }
             Click::ModalPrimary => self.modal_primary(),
@@ -1626,6 +1634,7 @@ fn build_status() -> Status {
             "未安装".into()
         },
         task: task::state_text().into(),
+        ready: true,
         ..Default::default()
     };
     if let Ok(Some(st)) = env::load_state() {
@@ -1690,10 +1699,13 @@ fn build_status() -> Status {
                 }
             };
 
-            // 补丁在内存不等于“已启用”：RDP 被外部关闭时不能显示绿色已启用。
+            // 补丁在内存不等于“已启用”：RDP 被外部关闭或开机任务失效时不能显示绿色已启用。
             if s.patch_ok && (host.rdp_deny.unwrap_or(1) != 0 || host.listener_rdp != Some(true)) {
                 s.patch_ok = false;
                 s.patch.push_str("（RDP 未开启）");
+            } else if s.patch_ok && !matches!(task::state_text(), "已注册" | "运行中") {
+                s.patch_ok = false;
+                s.patch.push_str("（开机任务异常）");
             }
 
             if preview_mode() {
@@ -1862,6 +1874,8 @@ mod tests {
             capable: false,
             ..Default::default()
         };
+        assert_eq!(s.pill(&t).0, "检测中");
+        s.ready = true;
         assert_eq!(s.pill(&t).0, "不可用");
         s.capable = true;
         s.module_pending = true;
