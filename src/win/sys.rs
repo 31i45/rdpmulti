@@ -917,6 +917,7 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
         .map(std::path::PathBuf::from)
         .map(|p| p.join("System32").join("icacls.exe"))
         .unwrap_or_else(|| std::path::PathBuf::from("icacls.exe"));
+
     // 普通用户若能预建该目录，就可能成为所有者并保留 WRITE_DAC；强制改为 Administrators。
     let set_owner = || {
         std::process::Command::new(&icacls)
@@ -927,52 +928,90 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
             .creation_flags(CREATE_NO_WINDOW)
             .status()
     };
-    let mut owner = set_owner().map_err(|e| format!("调用 icacls 失败：{e}"))?;
+    let owner = set_owner().map_err(|e| format!("调用 icacls 失败：{e}"))?;
     if !owner.success() {
         let takeown = std::env::var_os("SystemRoot")
             .map(std::path::PathBuf::from)
             .map(|p| p.join("System32").join("takeown.exe"))
             .unwrap_or_else(|| std::path::PathBuf::from("takeown.exe"));
-        let _ = std::process::Command::new(takeown)
+        // 旧版本可能已经用 /T /inheritance:r 把访问权剥掉；takeown 递归恢复所有权。
+        // 所有者改为 Administrators 后，即使 setowner 无法再次执行，也能继续写 DACL。
+        let out = std::process::Command::new(takeown)
             .arg("/f")
             .arg(dir)
             .arg("/a")
+            .arg("/r")
             .arg("/d")
             .arg("y")
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        owner = set_owner().map_err(|e| format!("调用 icacls 失败：{e}"))?;
+            .output()
+            .map_err(|e| format!("调用 takeown 失败：{e}"))?;
+        if !out.status.success() {
+            let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if text.is_empty() {
+                text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            }
+            return Err(format!(
+                "设置目录所有者失败（icacls {:?} / takeown {:?}）：{}；{text}",
+                owner.code(),
+                out.status.code(),
+                dir.display()
+            ));
+        }
     }
-    if !owner.success() {
-        return Err(format!(
-            "设置目录所有者失败（icacls 退出码 {:?}）：{}",
-            owner.code(),
-            dir.display()
-        ));
-    }
-    let out = std::process::Command::new(icacls)
-        .arg(dir)
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .arg("*S-1-5-18:(OI)(CI)F")
-        .arg("*S-1-5-32-544:(OI)(CI)F")
-        .arg("*S-1-5-32-545:(OI)(CI)RX")
-        .arg("/T")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("调用 icacls 失败：{e}"))?;
-    if !out.status.success() {
+
+    let run = |args: &[&std::ffi::OsStr]| -> Result<(), String> {
+        let out = std::process::Command::new(&icacls)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 icacls 失败：{e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
         let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if text.is_empty() {
             text = String::from_utf8_lossy(&out.stdout).trim().to_string();
         }
-        return Err(format!(
+        Err(format!(
             "收紧目录 ACL 失败（icacls 退出码 {:?}）：{}；{text}",
             out.status.code(),
             dir.display()
-        ));
-    }
-    Ok(())
+        ))
+    };
+
+    // 只对根目录移除继承，避免把每个子文件的继承权限也剥掉。
+    let root_args: Vec<&std::ffi::OsStr> = vec![
+        dir.as_os_str(),
+        std::ffi::OsStr::new("/inheritance:r"),
+        std::ffi::OsStr::new("/grant:r"),
+        std::ffi::OsStr::new("*S-1-5-18:(OI)(CI)F"),
+        std::ffi::OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
+        std::ffi::OsStr::new("*S-1-5-32-545:(OI)(CI)RX"),
+    ];
+    run(&root_args)?;
+
+    // 修复旧版本已损坏的子项：文件需要不带 (OI)(CI) 的有效权限；
+    // 子目录还需要可继承权限，供未来新建的文件继承。
+    let inherit_args: Vec<&std::ffi::OsStr> = vec![
+        dir.as_os_str(),
+        std::ffi::OsStr::new("/grant:r"),
+        std::ffi::OsStr::new("*S-1-5-18:(OI)(CI)F"),
+        std::ffi::OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
+        std::ffi::OsStr::new("*S-1-5-32-545:(OI)(CI)RX"),
+        std::ffi::OsStr::new("/T"),
+    ];
+    run(&inherit_args)?;
+
+    let file_args: Vec<&std::ffi::OsStr> = vec![
+        dir.as_os_str(),
+        std::ffi::OsStr::new("/grant:r"),
+        std::ffi::OsStr::new("*S-1-5-18:F"),
+        std::ffi::OsStr::new("*S-1-5-32-544:F"),
+        std::ffi::OsStr::new("*S-1-5-32-545:RX"),
+        std::ffi::OsStr::new("/T"),
+    ];
+    run(&file_args)
 }
 
 pub fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut f: F) -> bool {

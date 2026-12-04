@@ -143,7 +143,7 @@ pub fn state_summary() -> Option<String> {
     Some(format!("{account} · {created}"))
 }
 
-fn ensure_data_dir() -> Result<(), String> {
+pub fn ensure_data_dir() -> Result<(), String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
     sys::acl_restrict(&dir)

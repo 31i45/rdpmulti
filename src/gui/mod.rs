@@ -910,6 +910,10 @@ impl App {
                 });
             }
             Click::Prepare => {
+                if let Err(e) = env::ensure_data_dir() {
+                    self.show_message("无法修复数据目录权限", &e, true);
+                    return;
+                }
                 match HostProfile::detect() {
                     Ok(host) => {
                         if let Verdict::Unsupported(m) = host.verdict() {
@@ -934,6 +938,11 @@ impl App {
                 });
             }
             Click::Cleanup => {
+                // 旧版本可能已把状态文件的访问权剥掉；先修复数据目录 ACL 再读取。
+                if let Err(e) = env::ensure_data_dir() {
+                    self.show_message("无法修复数据目录权限", &e, true);
+                    return;
+                }
                 let state = match env::load_state() {
                     Ok(Some(s)) => s,
                     Ok(None) => {
@@ -982,6 +991,10 @@ impl App {
                 });
             }
             Click::Uninstall => {
+                if let Err(e) = env::ensure_data_dir() {
+                    self.show_message("无法修复数据目录权限", &e, true);
+                    return;
+                }
                 match env::load_state() {
                     Ok(Some(_)) => {
                         self.show_message(
