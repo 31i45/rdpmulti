@@ -249,20 +249,27 @@ pub fn ensure_data_dir() -> Result<(), String> {
     let trusted = existed && sys::file_owner_is_trusted(&dir);
     // 首次运行前标准用户可以预建 ProgramData\rdpmulti 并塞入 plan/state/cache。
     // 只要根目录不是管理员或 SYSTEM 创建的，就整棵清掉并重建，绝不继承其内容。
-    if existed && !trusted {
+    let rebuilt = existed && !trusted;
+    if rebuilt {
         std::fs::remove_dir_all(&dir).map_err(|e| {
             format!(
                 "数据目录 {} 来源不可信且无法清理：{e}；请手动检查后重试",
                 dir.display()
             )
         })?;
+        existed = false;
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    if existed {
+        // 旧版本可能留下可被标准用户写入的 DACL；先锁定，再清理子项。
+        sys::harden_dir_dacl(&dir)?;
+    } else {
+        sys::create_private_dir(&dir)?;
+    }
     // 根目录可信不代表子项可信：旧版本可能留下宽松 ACL，标准用户可预置状态/PDB。
     // 在递归 setowner 前删除所有非管理员/SYSTEM 拥有的条目，避免把攻击者文件“洗白”。
     purge_untrusted_entries(&dir)?;
     sys::acl_restrict(&dir)?;
-    if existed && !trusted {
+    if rebuilt {
         // 清理“删除”和“重建”之间可能被重新放入的残留。
         let _ = std::fs::remove_file(state_path());
         let _ = std::fs::remove_file(apply_error_path());

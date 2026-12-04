@@ -10,7 +10,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows::core::{BSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{LocalFree, HLOCAL, VARIANT_FALSE, VARIANT_TRUE};
+use windows::Win32::Foundation::{LocalFree, FALSE, HLOCAL, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::NetworkManagement::NetManagement::{
     NERR_Success, NERR_UserNotFound, NetApiBufferFree, NetLocalGroupAddMembers,
     NetLocalGroupDelMembers, NetLocalGroupGetMembers, NetUserAdd, NetUserDel, NetUserGetInfo,
@@ -19,12 +19,14 @@ use windows::Win32::NetworkManagement::NetManagement::{
 };
 use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, INetFwRule, NetFwPolicy2};
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    LookupAccountNameW, LookupAccountSidW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SID_NAME_USE,
+    LookupAccountNameW, LookupAccountSidW, SetFileSecurityW, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_NAME_USE,
 };
+use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
@@ -650,6 +652,73 @@ pub fn profile_dir(name: &str) -> PathBuf {
 }
 
 /// 状态文件、缓存文件只信任 Administrators 或 SYSTEM 创建的内容。
+fn sddl_descriptor(sddl: &str) -> Result<PSECURITY_DESCRIPTOR, String> {
+    let sddl_w = wide(sddl);
+    let mut sd = PSECURITY_DESCRIPTOR(null_mut());
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("解析安全描述符失败：{e}"))?;
+    }
+    Ok(sd)
+}
+
+fn free_descriptor(sd: PSECURITY_DESCRIPTOR) {
+    if !sd.0.is_null() {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+    }
+}
+
+/// 新建目录时直接使用仅 SYSTEM/Administrators 可写的受保护 DACL。
+/// 这样 ProgramData 的继承 ACL 不会在 create→acl_restrict 之间留下标准用户可写窗口。
+pub fn create_private_dir(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        // 已被其它实例/攻击者抢先创建：先收紧 DACL，再由调用方清理不可信子项。
+        return harden_dir_dacl(path);
+    }
+    let sd = sddl_descriptor("O:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)")?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: FALSE,
+    };
+    let path_w = wide(&path.to_string_lossy());
+    let result = unsafe { CreateDirectoryW(PCWSTR(path_w.as_ptr()), Some(&sa)) };
+    free_descriptor(sd);
+    match result {
+        Ok(()) => Ok(()),
+        // 另一个线程/实例已创建：交给后续 DACL 检查和清理。
+        Err(_) if path.is_dir() => Ok(()),
+        Err(e) => Err(format!("创建目录 {} 失败：{e}", path.display())),
+    }
+}
+
+/// 对已存在目录先设置受保护 DACL，再删除不可信子项，避免递归 setowner 洗白。
+pub fn harden_dir_dacl(path: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("读取目录 {} 属性失败：{e}", path.display()))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("拒绝收紧重解析点 {} 的 DACL", path.display()));
+    }
+    let sd = sddl_descriptor("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)")?;
+    let path_w = wide(&path.to_string_lossy());
+    let ok = unsafe { SetFileSecurityW(PCWSTR(path_w.as_ptr()), DACL_SECURITY_INFORMATION, sd) };
+    let err = (!ok.as_bool()).then(windows::core::Error::from_thread);
+    free_descriptor(sd);
+    match err {
+        None => Ok(()),
+        Some(e) => Err(format!("收紧目录 {} 的 DACL 失败：{e}", path.display())),
+    }
+}
+
 /// 把单个文件所有者改为 Administrators；提权进程新建文件默认属主仍可能是用户 SID。
 pub fn set_file_owner_admin(path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;

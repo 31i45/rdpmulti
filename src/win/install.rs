@@ -22,7 +22,7 @@ pub fn prepare_staging_dir() -> Result<(), String> {
         std::fs::remove_dir_all(&dir)
             .map_err(|e| format!("清空暂存目录 {} 失败：{e}", dir.display()))?;
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    sys::create_private_dir(&dir)?;
     sys::acl_restrict(&dir)
 }
 
@@ -47,7 +47,7 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
 
     let dir = install_dir();
     progress("创建安装目录");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    sys::create_private_dir(&dir)?;
     // 先拒绝重解析点并收紧 ACL，再备份/复制；否则旧目录的宽松 ACL 可让备份或临时文件被链接劫持。
     sys::acl_restrict(&dir)?;
 
