@@ -399,17 +399,44 @@ impl Renderer {
             &f.section,
             app.theme.text,
         );
-        self.text(
-            "启用 RDP、放通防火墙，并创建一个专用测试账户。",
-            Rt::new(
-                l.account.x + 20.0,
-                account_text_y + 30.0,
-                l.account.w - 340.0,
-                22.0,
-            ),
-            &f.subtitle,
-            app.theme.muted,
-        );
+        if app.status.targets.is_empty() {
+            self.text(
+                "启用 RDP、放通防火墙，并创建一个专用测试账户。",
+                Rt::new(
+                    l.account.x + 20.0,
+                    account_text_y + 30.0,
+                    l.account.w - 340.0,
+                    22.0,
+                ),
+                &f.subtitle,
+                app.theme.muted,
+            );
+        } else {
+            self.text(
+                &format!("连接：{}", app.status.targets),
+                Rt::new(
+                    l.account.x + 20.0,
+                    account_text_y + 30.0,
+                    l.account.w - 340.0,
+                    22.0,
+                ),
+                &f.subtitle,
+                app.theme.accent,
+            );
+            if !app.status.account.is_empty() {
+                self.text(
+                    &format!("账户：{}", app.status.account),
+                    Rt::new(
+                        l.account.x + 20.0,
+                        account_text_y + 52.0,
+                        l.account.w - 340.0,
+                        20.0,
+                    ),
+                    &f.subtitle,
+                    app.theme.muted,
+                );
+            }
+        }
         let dis = app.busy.is_some();
         self.button(
             l.prepare,
@@ -523,21 +550,37 @@ impl Renderer {
             return;
         }
         let Some(f) = self.fmt() else { return };
-        let tw =
-            (toast.text.chars().count() as f32 * 7.4 + 40.0).clamp(220.0, (w - 80.0).max(220.0));
-        let rt = Rt::new((w - tw) / 2.0, h - 86.0, tw, 38.0);
-        let bg = if app.theme.dark {
-            Color::rgb(58, 58, 58)
+        let max_w = (w - 96.0).clamp(260.0, 560.0);
+        let per_line = ((max_w - 40.0) / 7.0).max(10.0);
+        let mut lines = 0usize;
+        for line in toast.text.lines() {
+            lines += ((line.chars().count() as f32 / per_line).ceil() as usize).max(1);
+        }
+        let th = (lines as f32 * 19.0 + 26.0).clamp(54.0, 200.0);
+        let rt = Rt::new((w - max_w) / 2.0, (h - th - 34.0).max(8.0), max_w, th);
+        // 与主界面、弹窗一致：浅色/深色卡片 + 边框 + 左侧状态色条。
+        self.fill(rt, app.theme.border, 12.0);
+        self.fill(rt.inset(1.0), app.theme.card, 11.0);
+        let accent = if toast.error {
+            app.theme.danger
         } else {
-            Color::rgb(32, 32, 32)
+            app.theme.success
         };
-        self.fill(rt, bg, 8.0);
-        let color = if toast.error {
-            Color::rgb(255, 180, 180)
-        } else {
-            Color::rgb(255, 255, 255)
-        };
-        self.text(&toast.text, rt, &f.body, color);
+        self.fill(
+            Rt::new(rt.x + 12.0, rt.y + 12.0, 3.0, th - 24.0),
+            accent,
+            1.5,
+        );
+        self.text(
+            &toast.text,
+            Rt::new(rt.x + 24.0, rt.y + 10.0, max_w - 38.0, th - 20.0),
+            &f.body,
+            if toast.error {
+                app.theme.danger
+            } else {
+                app.theme.text
+            },
+        );
     }
 
     fn draw_modal(&self, app: &App, w: f32, h: f32) {

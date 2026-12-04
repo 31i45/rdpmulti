@@ -192,6 +192,8 @@ pub(crate) struct Status {
     pub patch_ok: bool,
     pub install: String,
     pub task: String,
+    pub account: String,
+    pub targets: String,
 }
 
 impl Status {
@@ -1146,10 +1148,18 @@ impl App {
     }
 
     fn toast(&mut self, text: String, error: bool) {
+        // 连接地址需要足够时间阅读；普通完成提示也不要一闪而过。
+        let seconds = if text.contains("连接") || text.contains("可连接") {
+            20
+        } else if error {
+            15
+        } else {
+            12
+        };
         self.toast = Some(Toast {
             text,
             error,
-            until: Instant::now() + Duration::from_secs(4),
+            until: Instant::now() + Duration::from_secs(seconds),
         });
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_TOAST);
@@ -1292,6 +1302,15 @@ fn build_status() -> Status {
         task: task::state_text().into(),
         ..Default::default()
     };
+    if let Ok(Some(st)) = env::load_state() {
+        if let Some(name) = st.test_user {
+            s.account = name;
+        }
+        let targets = env::connection_targets();
+        if !targets.is_empty() {
+            s.targets = targets.join(" 或 ");
+        }
+    }
     match HostProfile::detect() {
         Ok(host) => {
             s.os_line = host.os_line();
@@ -1447,7 +1466,7 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
 fn prepare_env(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<String, String> {
     let report: PrepReport = env::prepare(name, password, progress)?;
     let mut out = format!(
-        "远程账户 {} 已准备好（{}）。\n可连接：{}",
+        "远程账户 {} 已准备好（{}）。\n连接地址：{}",
         report.account,
         if report.created {
             "本次创建"
@@ -1460,6 +1479,9 @@ fn prepare_env(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<St
         out.push_str("\nTermService 已重启，之前的内存补丁已失效；请点击“一键启用”重新应用。");
     }
     out.push_str("\n请从另一台设备连接，不要使用 localhost。");
+    out.push_str(
+        "\n若连接时提示“其他用户已登录”，说明内存补丁尚未生效；请先点“一键启用”，确认状态显示 4/4 已应用。",
+    );
     Ok(out)
 }
 

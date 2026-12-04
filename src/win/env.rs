@@ -390,8 +390,19 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
     }
 
     let service_restarted = apply_rdp_state(&mut st, progress)?;
-    let port = sys::read_rdp_port();
 
+    Ok(PrepReport {
+        account: name.to_string(),
+        created,
+        port: sys::read_rdp_port(),
+        targets: connection_targets(),
+        service_restarted,
+    })
+}
+
+/// 当前 RDP 端口下，其它设备应连接的本机地址。
+pub fn connection_targets() -> Vec<String> {
+    let port = sys::read_rdp_port();
     let mut targets: Vec<String> = sys::local_ipv4_addresses()
         .into_iter()
         .map(|ip| format!("{ip}:{port}"))
@@ -399,14 +410,7 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
     if targets.is_empty() {
         targets.push(format!("{}:{port}", sys::hostname()));
     }
-
-    Ok(PrepReport {
-        account: name.to_string(),
-        created,
-        port,
-        targets,
-        service_restarted,
-    })
+    targets
 }
 
 /// 账户存在且注释仍是本工具写入的，才认为是本工具创建的。
