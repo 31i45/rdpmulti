@@ -21,6 +21,10 @@ path = "src/bin/symprobe.rs"
 name = "disas"
 path = "src/bin/disas.rs"
 
+[build-dependencies]
+# 仅用于把 assets/logo/rdpmulti.ico 编译进 exe 资源，供资源管理器与任务栏使用。
+winresource = { version = "0.1", default-features = false }
+
 [dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM,
-    LRESULT, RECT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HINSTANCE, HMODULE, HWND,
+    LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -34,8 +34,8 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_END,
@@ -44,15 +44,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG,
-    SPI_GETWORKAREA, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCLIENT, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG,
+    SM_CXICON, SM_CXSMICON, SPI_GETWORKAREA, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
+    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::check::{self, CheckState, Unsupported};
@@ -405,9 +406,29 @@ fn append_utf16_limited(dst: &mut String, text: &str, max: usize) {
     }
 }
 
+/// 载入 exe 内嵌的应用图标（资源 ID 1）。资源缺失时返回空句柄，退回系统默认图标。
+fn app_icon(module: HMODULE, dpi: u32, small: bool) -> HICON {
+    unsafe {
+        let metric = if small { SM_CXSMICON } else { SM_CXICON };
+        let size = GetSystemMetricsForDpi(metric, dpi).max(1);
+        match LoadImageW(
+            Some(HINSTANCE(module.0)),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        ) {
+            Ok(handle) => HICON(handle.0),
+            Err(_) => HICON::default(),
+        }
+    }
+}
+
 fn run_window(preview: bool) -> i32 {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let dpi = GetDpiForSystem();
         let class_w = wide("rdpmulti.gui");
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let wc = WNDCLASSW {
@@ -416,7 +437,7 @@ fn run_window(preview: bool) -> i32 {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: HINSTANCE(hinst.0),
-            hIcon: Default::default(),
+            hIcon: app_icon(hinst, dpi, false),
             hCursor: cursor,
             hbrBackground: Default::default(),
             lpszMenuName: PCWSTR::null(),
@@ -424,7 +445,6 @@ fn run_window(preview: bool) -> i32 {
         };
         let _ = RegisterClassW(&wc);
 
-        let dpi = GetDpiForSystem();
         let scale = dpi as f32 / 96.0;
         let mut work = RECT::default();
         let _ = SystemParametersInfoW(
@@ -468,6 +488,25 @@ fn run_window(preview: bool) -> i32 {
             Ok(h) => h,
             Err(_) => return 1,
         };
+        // 标题栏与任务栏分别使用对应尺寸的图标，避免系统把大图缩放出模糊边缘。
+        let icon_big = app_icon(hinst, dpi, false);
+        if !icon_big.0.is_null() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon_big.0 as isize)),
+            );
+        }
+        let icon_small = app_icon(hinst, dpi, true);
+        if !icon_small.0.is_null() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon_small.0 as isize)),
+            );
+        }
         let _ = SetWindowPos(
             hwnd,
             None,
