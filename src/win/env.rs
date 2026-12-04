@@ -373,6 +373,16 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
     if !existed && password.is_empty() {
         return Err("新账户需要设置密码".into());
     }
+    // 账户已存在时允许通过“准备远程账户”重置密码，解决忘记密码/旧密码失效后无法登录的问题。
+    if existed && !password.is_empty() {
+        if !created {
+            return Err(format!(
+                "账户 {name} 已存在且不是本工具创建的，拒绝修改它的密码。"
+            ));
+        }
+        progress("更新远程账户密码");
+        sys::set_user_password(name, password)?;
+    }
 
     // 先落盘首次状态，再创建账户：即使创建或后续步骤失败，清理仍能还原开关并删除残留。
     let mut st = state.unwrap_or_default();
@@ -498,11 +508,15 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         } else {
             None
         };
+        let mut profile_err = String::new();
         if let Some(sid) = &sid {
             progress("删除用户配置文件");
-            if sys::delete_profile(sid, &profile).is_err() {
+            if let Err(e) = sys::delete_profile(sid, &profile) {
+                profile_err = e;
                 std::thread::sleep(Duration::from_secs(2));
-                let _ = sys::delete_profile(sid, &profile);
+                if let Err(e2) = sys::delete_profile(sid, &profile) {
+                    profile_err = e2;
+                }
             }
         }
 
@@ -512,10 +526,22 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
                 errors.push(format!("删除账户 {name} 失败：{e}"));
             }
         }
+        // 账户删除后会话可能短暂残留，强制删目录前再踢一次，避免文件仍被占用。
+        let _ = sys::logoff_user_sessions(&name);
+        let _ = sys::wait_until(Duration::from_secs(5), || !sys::user_has_sessions(&name));
 
         if profile.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&profile) {
-                errors.push(format!("删除配置目录 {} 失败：{e}", profile.display()));
+            progress("接管并删除残留配置目录");
+            if let Err(e) = sys::remove_dir_force(&profile) {
+                let prefix = if profile_err.is_empty() {
+                    String::new()
+                } else {
+                    format!("（DeleteProfileW：{profile_err}）")
+                };
+                errors.push(format!(
+                    "删除配置目录 {} 失败：{e}{prefix}",
+                    profile.display()
+                ));
             }
         }
         if let Some(sid) = &sid {

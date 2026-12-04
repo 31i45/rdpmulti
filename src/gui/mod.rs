@@ -641,7 +641,6 @@ impl App {
         let Some(c) = char::from_u32(ch) else {
             return;
         };
-        let existing = self.modal_account_existing();
         let Some(Modal::Account {
             name,
             password,
@@ -656,8 +655,8 @@ impl App {
         *error = None;
         match focus {
             Field::Name if name.encode_utf16().count() + c.len_utf16() <= 20 => name.push(c),
-            Field::Password if !existing && password.chars().count() < 128 => password.push(c),
-            Field::Confirm if !existing && confirm.chars().count() < 128 => confirm.push(c),
+            Field::Password if password.chars().count() < 128 => password.push(c),
+            Field::Confirm if confirm.chars().count() < 128 => confirm.push(c),
             _ => {}
         }
         self.update_existing();
@@ -681,7 +680,6 @@ impl App {
                 self.repaint();
             }
             VK_BACK => {
-                let existing = self.modal_account_existing();
                 if let Some(Modal::Account {
                     name,
                     password,
@@ -696,26 +694,23 @@ impl App {
                         Field::Name => {
                             name.pop();
                         }
-                        Field::Password if !existing => {
+                        Field::Password => {
                             password.pop();
                         }
-                        Field::Confirm if !existing => {
+                        Field::Confirm => {
                             confirm.pop();
                         }
-                        _ => {}
                     }
                 }
                 self.update_existing();
                 self.repaint();
             }
             VK_TAB => {
-                let existing = self.modal_account_existing();
                 if let Some(Modal::Account { focus, .. }) = self.modal.as_mut() {
-                    *focus = match (*focus, existing) {
-                        (Field::Name, false) => Field::Password,
-                        (Field::Password, false) => Field::Confirm,
-                        (Field::Confirm, false) => Field::Name,
-                        _ => Field::Name,
+                    *focus = match *focus {
+                        Field::Name => Field::Password,
+                        Field::Password => Field::Confirm,
+                        Field::Confirm => Field::Name,
                     };
                 }
                 self.repaint();
@@ -755,7 +750,6 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let existing = self.modal_account_existing();
         let Some(Modal::Account {
             name,
             password,
@@ -780,7 +774,7 @@ impl App {
                     used += width;
                 }
             }
-            Field::Password if !existing => {
+            Field::Password => {
                 for c in text
                     .chars()
                     .take(128usize.saturating_sub(password.chars().count()))
@@ -788,7 +782,7 @@ impl App {
                     password.push(c);
                 }
             }
-            Field::Confirm if !existing => {
+            Field::Confirm => {
                 for c in text
                     .chars()
                     .take(128usize.saturating_sub(confirm.chars().count()))
@@ -796,7 +790,6 @@ impl App {
                     confirm.push(c);
                 }
             }
-            _ => {}
         }
         self.update_existing();
         self.repaint();
@@ -820,10 +813,6 @@ impl App {
             }
             self.repaint();
         }
-    }
-
-    fn modal_account_existing(&self) -> bool {
-        matches!(self.modal, Some(Modal::Account { existing: true, .. }))
     }
 
     fn update_existing(&mut self) {
@@ -1073,29 +1062,28 @@ impl App {
                     return;
                 }
                 let existing = sys::user_exists(&name);
-                if !existing {
-                    if password.is_empty() {
-                        self.modal = Some(Modal::Account {
-                            name,
-                            password,
-                            confirm,
-                            focus: Field::Password,
-                            error: Some("新账户需要设置密码".into()),
-                            existing,
-                        });
-                        return;
-                    }
-                    if password != confirm {
-                        self.modal = Some(Modal::Account {
-                            name,
-                            password,
-                            confirm,
-                            focus: Field::Confirm,
-                            error: Some("两次输入的密码不一致".into()),
-                            existing,
-                        });
-                        return;
-                    }
+                if !existing && password.is_empty() {
+                    self.modal = Some(Modal::Account {
+                        name,
+                        password,
+                        confirm,
+                        focus: Field::Password,
+                        error: Some("新账户需要设置密码".into()),
+                        existing,
+                    });
+                    return;
+                }
+                // 已存在账户：密码留空表示保持不变；填写则用于重置密码。
+                if !password.is_empty() && password != confirm {
+                    self.modal = Some(Modal::Account {
+                        name,
+                        password,
+                        confirm,
+                        focus: Field::Confirm,
+                        error: Some("两次输入的密码不一致".into()),
+                        existing,
+                    });
+                    return;
                 }
                 self.require_consent(Pending::Prepare { name, password });
             }

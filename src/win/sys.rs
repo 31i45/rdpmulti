@@ -405,6 +405,33 @@ pub fn create_user(name: &str, password: &str, comment: &str) -> Result<(), Stri
     Ok(())
 }
 
+pub fn set_user_password(name: &str, password: &str) -> Result<(), String> {
+    use windows::Win32::NetworkManagement::NetManagement::{NetUserSetInfo, USER_INFO_1003};
+    let name_w = wide(name);
+    let mut pass_w = wide(password);
+    let mut info = USER_INFO_1003 {
+        usri1003_password: PWSTR(pass_w.as_mut_ptr()),
+    };
+    let rc = unsafe {
+        NetUserSetInfo(
+            PCWSTR::null(),
+            PCWSTR(name_w.as_ptr()),
+            1003,
+            &mut info as *mut _ as *const u8,
+            None,
+        )
+    };
+    for b in pass_w.iter_mut() {
+        *b = 0;
+    }
+    if rc != NERR_Success {
+        return Err(format!(
+            "更新账户 {name} 的密码失败（NetAPI 错误 {rc}；请检查密码策略）"
+        ));
+    }
+    Ok(())
+}
+
 pub fn delete_user(name: &str) -> Result<(), String> {
     let name_w = wide(name);
     let rc = unsafe { NetUserDel(PCWSTR::null(), PCWSTR(name_w.as_ptr())) };
@@ -592,6 +619,63 @@ pub fn profile_dir(name: &str) -> PathBuf {
 
 pub fn profile_list_key(sid: &str) -> String {
     format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}")
+}
+
+/// 配置目录可能被旧 ACL（只有原用户有权限）或残留进程占住。
+/// 先接管所有权、重置并重建 ACL，再重试删除；用于“清理环境”的兜底。
+pub fn remove_dir_force(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if !path.exists() {
+        return Ok(());
+    }
+    let takeown = std::process::Command::new("takeown")
+        .arg("/f")
+        .arg(path)
+        .args(["/a", "/r", "/d", "y"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = takeown;
+
+    let reset = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/reset", "/T", "/C", "/L"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = reset;
+    let grant = std::process::Command::new("icacls")
+        .arg(path)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+            "/T",
+            "/C",
+            "/L",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = grant;
+
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => break,
+            Err(e) => {
+                last = e.to_string();
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(800));
+                }
+            }
+        }
+    }
+    if path.exists() {
+        return Err(format!(
+            "目录仍被占用或权限不足（{last}）；请关闭占用该目录的程序后重试"
+        ));
+    }
+    Ok(())
 }
 
 type FnDeleteProfileW = unsafe extern "system" fn(*const u16, *const u16, *const u16) -> i32;

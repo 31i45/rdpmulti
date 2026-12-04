@@ -657,44 +657,47 @@ impl Renderer {
                     &app.theme,
                     &f.field,
                 );
-                if *existing {
-                    self.text(
-                        "该账户已存在，将直接使用；清理时不会删除它。",
-                        l.hint,
-                        &f.body_wrap,
-                        app.theme.muted,
-                    );
+                let password_label = if *existing {
+                    "新密码（留空则保持不变）"
                 } else {
-                    self.text("密码", l.label_password, &f.caption, app.theme.muted);
-                    self.field(
-                        l.field_password,
-                        password,
-                        true,
-                        *focus == Field::Password,
-                        &app.theme,
-                        &f.field,
-                    );
-                    self.text("确认密码", l.label_confirm, &f.caption, app.theme.muted);
-                    self.field(
-                        l.field_confirm,
-                        confirm,
-                        true,
-                        *focus == Field::Confirm,
-                        &app.theme,
-                        &f.field,
-                    );
-                    let hint = if let Some(e) = error {
-                        e.as_str()
-                    } else {
-                        "密码需满足本机密码策略；账户仅用于远程桌面测试。"
-                    };
-                    let color = if error.is_some() {
-                        app.theme.danger
-                    } else {
-                        app.theme.muted
-                    };
-                    self.text(hint, l.hint, &f.body_wrap, color);
-                }
+                    "密码"
+                };
+                self.text(
+                    password_label,
+                    l.label_password,
+                    &f.caption,
+                    app.theme.muted,
+                );
+                self.field(
+                    l.field_password,
+                    password,
+                    true,
+                    *focus == Field::Password,
+                    &app.theme,
+                    &f.field,
+                );
+                self.text("确认密码", l.label_confirm, &f.caption, app.theme.muted);
+                self.field(
+                    l.field_confirm,
+                    confirm,
+                    true,
+                    *focus == Field::Confirm,
+                    &app.theme,
+                    &f.field,
+                );
+                let hint = if let Some(e) = error {
+                    e.as_str()
+                } else if *existing {
+                    "账户已存在，将直接使用。填写新密码可重置，留空则保持不变。"
+                } else {
+                    "密码需满足本机密码策略；账户仅用于远程桌面测试。"
+                };
+                let color = if error.is_some() {
+                    app.theme.danger
+                } else {
+                    app.theme.muted
+                };
+                self.text(hint, l.hint, &f.body_wrap, color);
             }
         }
 
