@@ -241,6 +241,13 @@ pub fn run_with(inv: &Invocation, host: &HostProfile) -> AppResult<()> {
     };
     plan.validate(host, pe)?;
     plan.store(&inv.out)?;
+    if crate::proc::is_elevated()
+        && (inv.out.starts_with(crate::win::data_dir())
+            || inv.out.starts_with(crate::win::install_dir()))
+    {
+        // 暂存计划会在后续 ensure_data_dir 的不可信清理中被检查；提权写入时固定属主。
+        crate::win::sys::set_file_owner_admin(&inv.out).map_err(AppError::Unsupported)?;
+    }
 
     let mut rows: Vec<Row> = Vec::new();
     for (idx, rva, source, symbol) in &located {

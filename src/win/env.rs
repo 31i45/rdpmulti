@@ -134,9 +134,9 @@ fn save_state(state: &PrepareState) -> Result<(), String> {
         serde_json::to_string_pretty(state).map_err(|e| format!("状态文件序列化失败：{e}"))?;
     crate::atomic::write(&path, text.as_bytes())
         .map_err(|e| format!("替换 {} 失败：{e}", path.display()))?;
-    if let Err(e) = sys::set_file_owner_admin(&path) {
-        let _ = std::fs::remove_file(&path);
-        return Err(e);
+    if !sys::file_owner_is_trusted(&path) {
+        // 设置失败时保留已写入的状态，不能把旧记录一并丢掉；下次清理前会重新校验。
+        sys::set_file_owner_admin(&path)?;
     }
     Ok(())
 }

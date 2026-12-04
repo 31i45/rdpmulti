@@ -160,6 +160,7 @@ pub fn ensure_pdb(
         .map_err(|e| AppError::Unsupported(format!("下载 {} 失败：{e}", pdb.pdb_name)))?;
     crate::atomic::write(&stamp, want.as_bytes())
         .map_err(|e| AppError::Unsupported(format!("写入符号校验标记失败：{e}")))?;
+    let _ = crate::win::sys::set_file_owner_admin(&stamp);
     Ok(dir.to_path_buf())
 }
 

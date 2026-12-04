@@ -632,10 +632,21 @@ pub fn set_file_owner_admin(path: &Path) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = std::process::Command::new(system32_path("icacls.exe"));
     cmd.arg(path)
-        .args(["/setowner", "*S-1-5-32-544"])
+        .args(["/setowner", "*S-1-5-32-544", "/L"])
         .creation_flags(CREATE_NO_WINDOW);
     let out = run_output_limited(cmd, Duration::from_secs(10))?;
     if out.status.success() {
+        return Ok(());
+    }
+    // 某些安全基线会拒绝 icacls 改属主；takeown /a 是等价的备用路径。
+    let mut takeown = std::process::Command::new(system32_path("takeown.exe"));
+    takeown
+        .arg("/f")
+        .arg(path)
+        .arg("/a")
+        .creation_flags(CREATE_NO_WINDOW);
+    let out2 = run_output_limited(takeown, Duration::from_secs(10))?;
+    if out2.status.success() {
         Ok(())
     } else {
         let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
