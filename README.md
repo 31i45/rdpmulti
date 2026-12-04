@@ -21,7 +21,7 @@ Download `rdpmulti.exe` from [Releases](https://github.com/31i45/rdpmulti/releas
 - Operation log and details for every step, with readable failure reasons.
 - Native Windows 11 look: standard window, DWM rounded corners and dark-mode support, Direct2D/DirectWrite rendering, no WebView and no external runtime dependencies.
 
-> The executable is currently unsigned, so SmartScreen may show an "Unknown publisher" prompt. This is normal for unsigned software; only download from this project's Releases and verify the SHA-256 listed there.
+> The executable is currently unsigned, so SmartScreen may show an "Unknown publisher" prompt. This is normal for unsigned software; only download from this project's Releases and verify the SHA-256 of the exe or zip listed there (the release also ships the raw exe next to the zip).
 
 ### Transparency
 

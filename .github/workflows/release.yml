@@ -61,21 +61,28 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          $stage = "dist/rdpmulti-$env:TAG-win-x64"
+          $name = "rdpmulti-$env:TAG-win-x64"
+          $stage = "dist/$name"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/rdpmulti.exe $stage
           Copy-Item README.md, README.zh-CN.md, CHANGELOG.md, DISCLAIMER.md, LICENSE $stage
           Copy-Item docs "$stage/docs" -Recurse
-          $zip = "dist/rdpmulti-$env:TAG-win-x64.zip"
+          $zip = "dist/$name.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  rdpmulti-$env:TAG-win-x64.zip" | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Copy-Item target/release/rdpmulti.exe "dist/$name.exe"
+          $exeHash = (Get-FileHash "dist/$name.exe" -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  $name.exe",
+            "$zipHash  $name.zip"
+          ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-assets
           path: |
             dist/*.zip
+            dist/*.exe
             dist/SHA256SUMS.txt
 
   publish:
@@ -98,6 +105,7 @@ jobs:
         run: |
           gh release create $env:TAG `
             --repo $env:REPO `
+            "dist/rdpmulti-$env:TAG-win-x64.exe" `
             "dist/rdpmulti-$env:TAG-win-x64.zip" `
             dist/SHA256SUMS.txt `
             --title "rdpmulti $env:TAG" `

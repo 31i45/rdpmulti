@@ -1,6 +1,6 @@
 [package]
 name = "rdpmulti"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.82"
 description = "Single-host RDP multi-session enabler (in-memory, plan-driven)"
