@@ -1074,7 +1074,7 @@ fn run_job(job: Job, progress: &dyn Fn(&str)) -> (Result<String, String>, Option
                 Ok("检查完成：补丁已生效。".into())
             } else if !status.capable {
                 Err(status.verdict.clone())
-            } else if status.patch.contains("未就绪") {
+            } else if status.patch.contains("待启用") {
                 Ok("远程桌面尚未就绪；点击“一键启用”会自动开启并应用补丁。".into())
             } else {
                 Ok(format!("{}；可点击“一键启用”。", status.patch))
@@ -1106,17 +1106,31 @@ fn build_status() -> Status {
                 Verdict::Capable => "支持".into(),
                 Verdict::Unsupported(m) => m,
             };
+            crate::proc::enable_debug_privilege();
             let service = if host.service.running {
                 "运行中"
             } else {
                 "已停止"
             };
+            let module =
+                host.service
+                    .pid
+                    .map(|pid| match crate::proc::loaded_module(pid, "termsrv.dll") {
+                        Ok(_) => Ok(true),
+                        Err(e) if e.message().contains("未找到") => Ok(false),
+                        Err(e) => Err(e.message().to_string()),
+                    });
             let rdp = if host.rdp_deny.unwrap_or(1) != 0 {
                 "RDP 未开启"
-            } else if host.listener_rdp == Some(true) {
-                "RDP 已就绪"
-            } else {
+            } else if host.listener_rdp != Some(true) {
                 "RDP 已开启，未监听"
+            } else {
+                match module {
+                    Some(Ok(true)) => "RDP 已就绪",
+                    Some(Ok(false)) => "RDP 已开启，模块未加载",
+                    Some(Err(_)) => "RDP 已开启，模块状态未知",
+                    None => "RDP 已开启，模块状态未知",
+                }
             };
             s.service = format!("{service} · {rdp}");
 
@@ -1139,8 +1153,9 @@ fn build_status() -> Status {
                         }
                         CheckState::NotApplied => s.patch = format!("0/{} 已应用", c.total),
                         CheckState::Partial(n) => s.patch = format!("{n}/{} 已应用", c.total),
-                        CheckState::Unsupported(m) if m.contains("尚未加载") => {
-                            s.patch = "待启用（远程桌面未就绪）".into();
+                        CheckState::Unsupported(m) if m == "TermService 尚未加载 termsrv.dll" =>
+                        {
+                            s.patch = "待启用（termsrv.dll 未加载）".into();
                         }
                         CheckState::Unsupported(m) => s.patch = m,
                     },

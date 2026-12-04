@@ -24,6 +24,9 @@ pub struct PrepareState {
     pub deny_ts: Option<u32>,
     #[serde(default)]
     pub firewall: BTreeMap<String, Option<bool>>,
+    /// 系统规则缺失时由本工具创建的自定义规则；清理时删除。
+    #[serde(default)]
+    pub created_firewall: Vec<String>,
     #[serde(default)]
     pub test_user: Option<String>,
     #[serde(default)]
@@ -167,25 +170,53 @@ fn rdp_paths_ready(port: u16) -> bool {
     sys::is_port_listening(port) && module_loaded()
 }
 
+fn enable_firewall_or_create(
+    state: &mut PrepareState,
+    rule: &str,
+    port: u16,
+    protocol: &str,
+    required: bool,
+    progress: &dyn Fn(&str),
+) -> Result<(), String> {
+    match sys::set_firewall_rule(rule, true) {
+        Ok(()) => Ok(()),
+        Err(e) if e.contains("防火墙规则不存在") => {
+            let name = format!("rdpmulti-RDP-{protocol}-{port}");
+            if sys::firewall_rule_enabled(&name).is_some() {
+                return sys::set_firewall_rule(&name, true);
+            }
+            progress(&format!("系统规则缺失，创建 {name}"));
+            sys::create_firewall_rule(&name, port, protocol)?;
+            if !state.created_firewall.iter().any(|r| r == &name) {
+                state.created_firewall.push(name.clone());
+                if let Err(e) = save_state(state) {
+                    let _ = sys::delete_firewall_rule(&name);
+                    return Err(format!("记录防火墙状态失败，已撤销新规则：{e}"));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if !required => {
+            progress(&format!("提示：{e}（UDP 规则不影响 TCP 连接）"));
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "放通 {rule} 失败：{e}\n请检查 Windows 防火墙策略后重试。"
+        )),
+    }
+}
+
 /// 开启 RDP 开关、放通防火墙，并确保 TermService 已加载 termsrv.dll。
 /// 已经就绪时不会重启服务，避免无谓地清掉现有内存补丁。
-fn apply_rdp_state(progress: &dyn Fn(&str)) -> Result<bool, String> {
+fn apply_rdp_state(state: &mut PrepareState, progress: &dyn Fn(&str)) -> Result<bool, String> {
     progress("开启远程桌面");
     sys::write_deny_ts(0)?;
 
-    progress("放通远程桌面防火墙规则");
-    for rule in RDP_RULES {
-        if let Err(e) = sys::set_firewall_rule(rule, true) {
-            if rule.ends_with("In-TCP") {
-                return Err(format!(
-                    "放通 {rule} 失败：{e}\n请检查 Windows 防火墙策略后重试。"
-                ));
-            }
-            progress(&format!("提示：{e}（UDP 规则不影响 TCP 连接）"));
-        }
-    }
-
     let port = sys::read_rdp_port();
+    progress("放通远程桌面防火墙规则");
+    enable_firewall_or_create(state, RDP_RULES[0], port, "TCP", true, progress)?;
+    enable_firewall_or_create(state, RDP_RULES[1], port, "UDP", false, progress)?;
+
     if rdp_paths_ready(port) {
         return Ok(false);
     }
@@ -225,6 +256,7 @@ fn apply_rdp_state(progress: &dyn Fn(&str)) -> Result<bool, String> {
 
 /// 一键启用的前置：确保 RDP 开关、防火墙、监听与 termsrv.dll 都已就绪。
 pub fn ensure_rdp_ready(host: &HostProfile, progress: &dyn Fn(&str)) -> Result<bool, String> {
+    crate::proc::enable_debug_privilege();
     if rdp_ready(host) {
         return Ok(false);
     }
@@ -235,10 +267,11 @@ pub fn ensure_rdp_ready(host: &HostProfile, progress: &dyn Fn(&str)) -> Result<b
     if dirty || !state_path().exists() {
         save_state(&state)?;
     }
-    apply_rdp_state(progress)
+    apply_rdp_state(&mut state, progress)
 }
 
 pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<PrepReport, String> {
+    crate::proc::enable_debug_privilege();
     validate_account_name(name).map_err(str::to_string)?;
     ensure_data_dir()?;
     let state = load_state()?;
@@ -288,7 +321,7 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
         ));
     }
 
-    let service_restarted = apply_rdp_state(progress)?;
+    let service_restarted = apply_rdp_state(&mut st, progress)?;
     let port = sys::read_rdp_port();
 
     let mut targets: Vec<String> = sys::local_ipv4_addresses()
@@ -340,8 +373,10 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         }
 
         progress("删除本地账户");
-        if let Err(e) = sys::delete_user(&name) {
-            errors.push(format!("删除账户 {name} 失败：{e}"));
+        if sys::user_exists(&name) {
+            if let Err(e) = sys::delete_user(&name) {
+                errors.push(format!("删除账户 {name} 失败：{e}"));
+            }
         }
 
         let profile = sys::profile_dir(&name);
@@ -361,6 +396,13 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
     }
 
     // 无论账户删除是否成功，都必须还原开关，避免 RDP 被永久放开。
+    for rule in &state.created_firewall {
+        if sys::firewall_rule_enabled(rule).is_some() {
+            if let Err(e) = sys::delete_firewall_rule(rule) {
+                errors.push(format!("删除自建防火墙规则 {rule} 失败：{e}"));
+            }
+        }
+    }
     for (rule, original) in &state.firewall {
         if let Some(original) = original {
             if let Err(e) = sys::set_firewall_rule(rule, *original) {

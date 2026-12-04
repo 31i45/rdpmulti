@@ -242,13 +242,46 @@ pub fn stop_service(name: &str) -> Result<(), String> {
         let _ = CloseServiceHandle(svc);
         let _ = CloseServiceHandle(scm);
         if let Err(e) = rc {
-            // 1062 = 服务未启动
-            if e.code().0 as u32 != 1062 {
-                return Err(format!("停止 {name} 失败（Win32 错误 {}）", e.code().0));
+            // 1051 = 有依赖服务正在运行；1062 = 服务未启动。
+            let hr = e.code().0 as u32;
+            let win32 = hr & 0xFFFF;
+            if win32 == 1062 {
+                return Ok(());
+            }
+            if win32 != 1051 {
+                return Err(format!("停止 {name} 失败（Win32 错误 {win32}）"));
+            }
+            if let Err(e) = stop_dependents_with_net(name) {
+                return Err(format!("停止 {name} 失败：{e}"));
             }
         }
-        Ok(())
     }
+    Ok(())
+}
+
+/// ControlService 不会自动停止依赖服务；旧脚本的 Stop-Service -Force 会。
+/// 用 net stop /y 作为等价的强制停止路径。
+fn stop_dependents_with_net(name: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let net = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("System32").join("net.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from("net.exe"));
+    let out = std::process::Command::new(net)
+        .args(["stop", name, "/y"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("调用 net stop 失败：{e}"))?;
+    if !out.status.success() {
+        let text = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "{}（net stop 退出码 {:?}）",
+            text.trim(),
+            out.status.code()
+        ));
+    }
+    Ok(())
 }
 
 pub fn restart_service(name: &str) -> Result<(), String> {
@@ -662,6 +695,53 @@ pub fn set_firewall_rule(name: &str, enabled: bool) -> Result<(), String> {
         rule.SetEnabled(if enabled { VARIANT_TRUE } else { VARIANT_FALSE })
             .map_err(|e| format!("设置防火墙规则 {name} 失败（0x{:08X}）", e.code().0))
     }
+}
+
+fn netsh(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("System32").join("netsh.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from("netsh.exe"));
+    let out = std::process::Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("调用 netsh 失败：{e}"))?;
+    if !out.status.success() {
+        let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if text.is_empty() {
+            text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
+        return Err(format!("netsh 退出码 {:?}：{text}", out.status.code()));
+    }
+    Ok(())
+}
+
+/// 系统自带的远程桌面规则可能被策略删除；此时为实际 RDP 端口创建等价规则。
+pub fn create_firewall_rule(name: &str, port: u16, protocol: &str) -> Result<(), String> {
+    let name_arg = format!("name={name}");
+    let proto_arg = format!("protocol={protocol}");
+    let port_arg = format!("localport={port}");
+    netsh(&[
+        "advfirewall",
+        "firewall",
+        "add",
+        "rule",
+        &name_arg,
+        "dir=in",
+        "action=allow",
+        &proto_arg,
+        &port_arg,
+    ])
+    .map_err(|e| format!("创建防火墙规则 {name} 失败：{e}"))
+}
+
+pub fn delete_firewall_rule(name: &str) -> Result<(), String> {
+    let name_arg = format!("name={name}");
+    netsh(&["advfirewall", "firewall", "delete", "rule", &name_arg])
+        .map_err(|e| format!("删除防火墙规则 {name} 失败：{e}"))
 }
 
 // ---------------------------------------------------------------------------

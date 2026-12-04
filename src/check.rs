@@ -37,6 +37,7 @@ pub fn require_admin() -> AppResult<()> {
 
 pub fn run(host: &HostProfile, plan: Option<&Plan>, plan_path: &Path) -> AppResult<Check> {
     require_admin()?;
+    crate::proc::enable_debug_privilege();
     if let Verdict::Unsupported(m) = host.verdict() {
         return Ok(Check {
             total: 0,
@@ -86,10 +87,19 @@ pub fn run(host: &HostProfile, plan: Option<&Plan>, plan_path: &Path) -> AppResu
     }
     let module = match proc::loaded_module(pid, "termsrv.dll") {
         Ok(m) => m,
-        Err(_) => {
+        Err(e) if e.message().contains("未找到") => {
             return Ok(Check {
                 total: plan.ops.len(),
                 state: CheckState::Unsupported("TermService 尚未加载 termsrv.dll".into()),
+            })
+        }
+        Err(e) => {
+            return Ok(Check {
+                total: plan.ops.len(),
+                state: CheckState::Unsupported(format!(
+                    "读取 TermService 模块失败：{}",
+                    e.message()
+                )),
             })
         }
     };
