@@ -79,7 +79,10 @@ fn apply_error_path() -> std::path::PathBuf {
 pub fn record_apply_error(message: &str) {
     let path = apply_error_path();
     let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(path, message);
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, message).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
 }
 
 pub fn clear_apply_error() {
@@ -421,11 +424,6 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
     })
 }
 
-/// 重启 TermService，让内存中重新加载磁盘上的 termsrv.dll。
-pub fn restart_term_service() -> Result<(), String> {
-    sys::restart_service("TermService")
-}
-
 /// 当前 RDP 端口下，其它设备应连接的本机地址。
 pub fn connection_targets() -> Vec<String> {
     let port = sys::read_rdp_port();
@@ -445,9 +443,20 @@ pub fn account_is_ours(name: &str) -> bool {
 }
 
 pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
-    // 先收紧数据目录，再读取状态文件，避免普通用户预建目录后写入伪造记录。
-    ensure_data_dir()?;
-    let Some(state) = load_state()? else {
+    // 先尝试读取；失败通常是旧版本 ACL 损坏，此时再修复后重读。
+    let mut loaded = load_state();
+    if loaded.is_err() {
+        if let Err(fix) = ensure_data_dir() {
+            return Err(format!(
+                "{}\n尝试修复数据目录权限失败：{fix}",
+                loaded.err().unwrap_or_default()
+            ));
+        }
+        loaded = load_state();
+    }
+    // 收紧权限是安全加固，但不应阻断已经能读到状态的还原流程。
+    let _ = ensure_data_dir();
+    let Some(state) = loaded? else {
         return Err("没有可清理的记录：prepare-state.json 不存在。".into());
     };
     let name = state
@@ -647,6 +656,7 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         out.push_str("清理完成：一键启用时开启的远程桌面开关与防火墙规则已还原。");
     }
     out.push_str("\n系统事件日志（登录/注销审计记录）无法也不应删除。");
+    clear_apply_error();
     Ok(out)
 }
 

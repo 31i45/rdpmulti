@@ -982,6 +982,15 @@ pub fn acl_restrict(dir: &Path) -> Result<(), String> {
         ))
     };
 
+    // 先清掉历史版本/其它程序留下的显式 ACE，再按白名单重建；
+    // /reset 会把继承关系恢复，不会像 /inheritance:r /T 那样锁死子文件。
+    let reset_args: Vec<&std::ffi::OsStr> = vec![
+        dir.as_os_str(),
+        std::ffi::OsStr::new("/reset"),
+        std::ffi::OsStr::new("/T"),
+    ];
+    run(&reset_args)?;
+
     // 只对根目录移除继承，避免把每个子文件的继承权限也剥掉。
     let root_args: Vec<&std::ffi::OsStr> = vec![
         dir.as_os_str(),

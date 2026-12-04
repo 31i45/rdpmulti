@@ -940,11 +940,8 @@ impl App {
                 });
             }
             Click::Cleanup => {
-                // 旧版本可能已把状态文件的访问权剥掉；先修复数据目录 ACL 再读取。
-                if let Err(e) = env::ensure_data_dir() {
-                    self.show_message("无法修复数据目录权限", &e, true);
-                    return;
-                }
+                // 旧版本可能已把状态文件的访问权剥掉；尽力修复，失败也继续尝试读取。
+                let _ = env::ensure_data_dir();
                 let state = match env::load_state() {
                     Ok(Some(s)) => s,
                     Ok(None) => {
@@ -993,10 +990,7 @@ impl App {
                 });
             }
             Click::Uninstall => {
-                if let Err(e) = env::ensure_data_dir() {
-                    self.show_message("无法修复数据目录权限", &e, true);
-                    return;
-                }
+                let _ = env::ensure_data_dir();
                 match env::load_state() {
                     Ok(Some(_)) => {
                         self.show_message(
@@ -1237,7 +1231,7 @@ impl App {
                         Ok(msg) => {
                             if !msg.is_empty() {
                                 self.log.push(format!("✓ {msg}"));
-                                if msg.contains('\n') || msg.chars().count() > 100 {
+                                if msg.contains('\n') || msg.chars().count() > 35 {
                                     // 多行结果（尤其是连接地址）用可滚动的详情弹窗，避免卡片裁切。
                                     self.modal = Some(Modal::Details {
                                         title: "操作完成".into(),
@@ -1254,7 +1248,15 @@ impl App {
                         }
                         Err(e) => {
                             self.log.push(format!("✗ {e}"));
-                            self.show_message("操作未完成", &e, true);
+                            if e.contains('\n') || e.chars().count() > 35 {
+                                self.modal = Some(Modal::Details {
+                                    title: "操作未完成".into(),
+                                    text: e,
+                                    scroll: 0.0,
+                                });
+                            } else {
+                                self.show_message("操作未完成", &e, true);
+                            }
                         }
                     }
                 }
@@ -1445,6 +1447,7 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
     let dir = install::install(progress)?;
 
     progress("以 SYSTEM 身份应用内存补丁");
+    env::clear_apply_error();
     let run_task = |progress: &dyn Fn(&str)| -> Result<i32, String> {
         let before = task::run_now()?;
         if let Err(e) = task::wait_started(before, Duration::from_secs(10)) {
@@ -1454,34 +1457,13 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
         task::wait_idle(Duration::from_secs(120))?;
         Ok(task::last_result().unwrap_or(-1))
     };
-    let mut code = run_task(progress)?;
+    let code = run_task(progress)?;
 
     progress("回读校验");
-    let mut check_host = HostProfile::detect().map_err(|e| e.message().to_string())?;
-    let mut plan = Plan::load(&win::installed_plan()).map_err(|e| e.message().to_string())?;
-    let mut chk = check::run(&check_host, Some(&plan), &win::installed_plan())
+    let check_host = HostProfile::detect().map_err(|e| e.message().to_string())?;
+    let plan = Plan::load(&win::installed_plan()).map_err(|e| e.message().to_string())?;
+    let chk = check::run(&check_host, Some(&plan), &win::installed_plan())
         .map_err(|e| e.message().to_string())?;
-
-    // 如果 TermService 里仍是更新前的旧映像，或是别的工具留下的补丁字节，
-    // apply 会以 Verify(4) 拒绝写入。重启服务后重试一次，避免让用户手动重启电脑。
-    let verify_detail = env::last_apply_error().unwrap_or_default();
-    if !matches!(chk.state, CheckState::Applied)
-        && (verify_detail.contains("与磁盘文件不一致")
-            || verify_detail.contains("当前字节")
-            || verify_detail.contains("内存映像"))
-    {
-        progress("检测到 TermService 映像/字节与计划不一致，重启服务后重试");
-        env::restart_term_service()?;
-        std::thread::sleep(Duration::from_secs(1));
-        let refreshed = HostProfile::detect().map_err(|e| e.message().to_string())?;
-        let _ = env::ensure_rdp_ready(&refreshed, progress)?;
-        code = run_task(progress)?;
-        progress("重新回读校验");
-        check_host = HostProfile::detect().map_err(|e| e.message().to_string())?;
-        plan = Plan::load(&win::installed_plan()).map_err(|e| e.message().to_string())?;
-        chk = check::run(&check_host, Some(&plan), &win::installed_plan())
-            .map_err(|e| e.message().to_string())?;
-    }
 
     let detail = env::last_apply_error().unwrap_or_default();
     match chk.state {
@@ -1530,7 +1512,7 @@ fn prepare_env(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<St
     }
     out.push_str("\n请从另一台设备连接，不要使用 localhost。");
     out.push_str(
-        "\n若连接时提示“其他用户已登录”，说明内存补丁尚未生效；请先点“一键启用”，确认状态显示 4/4 已应用。",
+        "\n若连接时提示“其他用户已登录”，说明内存补丁尚未生效；请先点“一键启用”，确认状态显示“补丁已生效”。",
     );
     Ok(out)
 }

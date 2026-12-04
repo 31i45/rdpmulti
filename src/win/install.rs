@@ -120,6 +120,7 @@ pub fn uninstall(progress: &dyn Fn(&str)) -> Result<String, String> {
     if super::env::load_state()?.is_some() {
         return Err("检测到尚未还原的 RDP/防火墙/账户记录，请先执行「清理环境」再卸载。".into());
     }
+    super::env::clear_apply_error();
     progress("删除开机任务");
     task::delete()?;
 
