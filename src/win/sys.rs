@@ -621,11 +621,33 @@ pub fn profile_list_key(sid: &str) -> String {
     format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}")
 }
 
-/// 配置目录可能被旧 ACL（只有原用户有权限）或残留进程占住。
-/// 先普通删除；失败才接管所有权、重置 ACL 并重试。用于“清理环境”的兜底。
-pub fn remove_dir_force(path: &Path, restore_user: Option<&str>) -> Result<(), String> {
+fn run_limited(mut cmd: std::process::Command, timeout: Duration) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(mut child) = cmd.creation_flags(CREATE_NO_WINDOW).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                // 超时或等待失败：杀掉子进程，绝不把 GUI 永久卡住。
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// 配置目录可能被旧 ACL（只有原用户有权限）或残留进程占住。
+/// 先普通删除；失败才接管根目录所有权、重置根 ACL 并重试。
+/// 关键：所有外部命令都不带 /T，也不递归遍历 Profile，避免 junction 循环导致 CPU 卡死。
+pub fn remove_dir_force(path: &Path, restore_user: Option<&str>) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     if !path.exists() {
@@ -641,38 +663,38 @@ pub fn remove_dir_force(path: &Path, restore_user: Option<&str>) -> Result<(), S
         return Ok(());
     }
 
+    let takeown = system32_path("takeown.exe");
+    let _ = run_limited(
+        {
+            let mut c = std::process::Command::new(&takeown);
+            c.arg("/f").arg(path).arg("/a");
+            c
+        },
+        Duration::from_secs(15),
+    );
     let icacls = system32_path("icacls.exe");
-    // 只接管根目录的所有权，不递归，避免 takeown /r 跟随 junction 改到其它目录。
-    let _ = std::process::Command::new(system32_path("takeown.exe"))
-        .arg("/f")
-        .arg(path)
-        .arg("/a")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    // /L 只作用于链接本身，避免通过 junction 改到其它目录；/C 允许部分文件失败后继续。
-    let _ = std::process::Command::new(&icacls)
-        .arg(path)
-        .args(["/setowner", "*S-1-5-32-544", "/T", "/C", "/L"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = std::process::Command::new(&icacls)
-        .arg(path)
-        .args(["/reset", "/T", "/C", "/L"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = std::process::Command::new(&icacls)
-        .arg(path)
-        .args([
-            "/grant:r",
-            "*S-1-5-18:F",
-            "*S-1-5-32-544:F",
-            "*S-1-5-32-545:RX",
-            "/T",
-            "/C",
-            "/L",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let _ = run_limited(
+        {
+            let mut c = std::process::Command::new(&icacls);
+            c.arg(path).args(["/reset", "/C"]);
+            c
+        },
+        Duration::from_secs(10),
+    );
+    let _ = run_limited(
+        {
+            let mut c = std::process::Command::new(&icacls);
+            c.arg(path).args([
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "*S-1-5-32-545:(OI)(CI)RX",
+                "/C",
+            ]);
+            c
+        },
+        Duration::from_secs(10),
+    );
 
     let mut last = String::new();
     for attempt in 0..3 {
@@ -689,13 +711,15 @@ pub fn remove_dir_force(path: &Path, restore_user: Option<&str>) -> Result<(), S
     if path.exists() {
         // 删除失败时把账户的访问权还回去，避免目录留下却无法再次登录。
         if let Some(user) = restore_user {
-            let _ = std::process::Command::new(&icacls)
-                .arg(path)
-                .args(["/grant:r"])
-                .arg(format!("{user}:F"))
-                .args(["/T", "/C", "/L"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            let _ = run_limited(
+                {
+                    let mut c = std::process::Command::new(&icacls);
+                    c.arg(path).args(["/grant:r"]);
+                    c.arg(format!("{user}:(OI)(CI)F")).arg("/C");
+                    c
+                },
+                Duration::from_secs(10),
+            );
         }
         return Err(format!(
             "目录仍被占用或权限不足（{last}）；请关闭占用该目录的程序后重试"
