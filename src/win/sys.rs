@@ -872,10 +872,12 @@ pub fn local_ipv4_addresses() -> Vec<String> {
     if rc != 0 {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut out: Vec<(u32, String)> = Vec::new();
     let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     unsafe {
         while !cur.is_null() {
+            // 路由 metric 越小越优先；这样物理网卡通常排在 VMware/Hyper-V/WSL 虚拟网卡前面。
+            let metric = (*cur).Ipv4Metric;
             let mut ua = (*cur).FirstUnicastAddress;
             while !ua.is_null() {
                 let sa = (*ua).Address.lpSockaddr;
@@ -883,7 +885,7 @@ pub fn local_ipv4_addresses() -> Vec<String> {
                     let sin = &*(sa as *const SOCKADDR_IN);
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
                     if !ip.is_loopback() && !ip.is_link_local() {
-                        out.push(ip.to_string());
+                        out.push((metric, ip.to_string()));
                     }
                 }
                 ua = (*ua).Next;
@@ -891,9 +893,9 @@ pub fn local_ipv4_addresses() -> Vec<String> {
             cur = (*cur).Next;
         }
     }
-    out.sort();
-    out.dedup();
-    out
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.dedup_by(|a, b| a.1 == b.1);
+    out.into_iter().map(|(_, ip)| ip).collect()
 }
 
 pub fn hostname() -> String {

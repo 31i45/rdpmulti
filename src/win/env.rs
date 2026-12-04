@@ -72,6 +72,27 @@ pub fn state_path() -> std::path::PathBuf {
     data_dir().join("prepare-state.json")
 }
 
+fn apply_error_path() -> std::path::PathBuf {
+    data_dir().join("last-apply-error.txt")
+}
+
+pub fn record_apply_error(message: &str) {
+    let path = apply_error_path();
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(path, message);
+}
+
+pub fn clear_apply_error() {
+    let _ = std::fs::remove_file(apply_error_path());
+}
+
+pub fn last_apply_error() -> Option<String> {
+    std::fs::read_to_string(apply_error_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn load_state() -> Result<Option<PrepareState>, String> {
     let path = state_path();
     if !path.exists() {
@@ -398,6 +419,11 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
         targets: connection_targets(),
         service_restarted,
     })
+}
+
+/// 重启 TermService，让内存中重新加载磁盘上的 termsrv.dll。
+pub fn restart_term_service() -> Result<(), String> {
+    sys::restart_service("TermService")
 }
 
 /// 当前 RDP 端口下，其它设备应连接的本机地址。

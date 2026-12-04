@@ -67,7 +67,18 @@ fn dispatch(inv: Invocation) -> ExitCode {
                 ExitCode::from(2)
             }
         }),
-        Command::Apply => run_apply(&inv, &host).map(|()| ExitCode::SUCCESS),
+        Command::Apply => {
+            crate::win::env::clear_apply_error();
+            let result = run_apply(&inv, &host);
+            if let Err(e) = &result {
+                crate::win::env::record_apply_error(&format!(
+                    "退出码 {}：{}",
+                    e.code(),
+                    e.message()
+                ));
+            }
+            result.map(|()| ExitCode::SUCCESS)
+        }
     };
     match code {
         Ok(code) => code,

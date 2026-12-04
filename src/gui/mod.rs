@@ -1237,7 +1237,16 @@ impl App {
                         Ok(msg) => {
                             if !msg.is_empty() {
                                 self.log.push(format!("✓ {msg}"));
-                                self.toast(msg, false);
+                                if msg.contains('\n') || msg.chars().count() > 100 {
+                                    // 多行结果（尤其是连接地址）用可滚动的详情弹窗，避免卡片裁切。
+                                    self.modal = Some(Modal::Details {
+                                        title: "操作完成".into(),
+                                        text: msg,
+                                        scroll: 0.0,
+                                    });
+                                } else {
+                                    self.toast(msg, false);
+                                }
                             }
                             if !had_status {
                                 refresh = true;
@@ -1307,8 +1316,12 @@ fn build_status() -> Status {
             s.account = name;
         }
         let targets = env::connection_targets();
-        if !targets.is_empty() {
-            s.targets = targets.join(" 或 ");
+        if let Some(first) = targets.first() {
+            s.targets = if targets.len() > 1 {
+                format!("{first} 等 {} 个地址", targets.len())
+            } else {
+                first.clone()
+            };
         }
     }
     match HostProfile::detect() {
@@ -1432,25 +1445,62 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
     let dir = install::install(progress)?;
 
     progress("以 SYSTEM 身份应用内存补丁");
-    let before = task::run_now()?;
-    if let Err(e) = task::wait_started(before, Duration::from_secs(10)) {
-        // 任务可能已排队或刚结束；以 wait_idle + 回读校验为准，不在这里误报失败。
-        progress(&format!("任务启动较慢：{e}；继续等待任务完成"));
-    }
-    task::wait_idle(Duration::from_secs(120))?;
-    let code = task::last_result().unwrap_or(-1);
+    let run_task = |progress: &dyn Fn(&str)| -> Result<i32, String> {
+        let before = task::run_now()?;
+        if let Err(e) = task::wait_started(before, Duration::from_secs(10)) {
+            // 任务可能已排队或刚结束；以 wait_idle + 回读校验为准，不在这里误报失败。
+            progress(&format!("任务启动较慢：{e}；继续等待任务完成"));
+        }
+        task::wait_idle(Duration::from_secs(120))?;
+        Ok(task::last_result().unwrap_or(-1))
+    };
+    let mut code = run_task(progress)?;
 
     progress("回读校验");
-    let check_host = HostProfile::detect().map_err(|e| e.message().to_string())?;
-    let plan = Plan::load(&win::installed_plan()).map_err(|e| e.message().to_string())?;
-    let chk = check::run(&check_host, Some(&plan), &win::installed_plan())
+    let mut check_host = HostProfile::detect().map_err(|e| e.message().to_string())?;
+    let mut plan = Plan::load(&win::installed_plan()).map_err(|e| e.message().to_string())?;
+    let mut chk = check::run(&check_host, Some(&plan), &win::installed_plan())
         .map_err(|e| e.message().to_string())?;
+
+    // 如果 TermService 里仍是更新前的旧映像，或是别的工具留下的补丁字节，
+    // apply 会以 Verify(4) 拒绝写入。重启服务后重试一次，避免让用户手动重启电脑。
+    let verify_detail = env::last_apply_error().unwrap_or_default();
+    if !matches!(chk.state, CheckState::Applied)
+        && (verify_detail.contains("与磁盘文件不一致")
+            || verify_detail.contains("当前字节")
+            || verify_detail.contains("内存映像"))
+    {
+        progress("检测到 TermService 映像/字节与计划不一致，重启服务后重试");
+        env::restart_term_service()?;
+        std::thread::sleep(Duration::from_secs(1));
+        let refreshed = HostProfile::detect().map_err(|e| e.message().to_string())?;
+        let _ = env::ensure_rdp_ready(&refreshed, progress)?;
+        code = run_task(progress)?;
+        progress("重新回读校验");
+        check_host = HostProfile::detect().map_err(|e| e.message().to_string())?;
+        plan = Plan::load(&win::installed_plan()).map_err(|e| e.message().to_string())?;
+        chk = check::run(&check_host, Some(&plan), &win::installed_plan())
+            .map_err(|e| e.message().to_string())?;
+    }
+
+    let detail = env::last_apply_error().unwrap_or_default();
     match chk.state {
-        CheckState::Applied => Ok(format!(
-            "补丁已生效（{}/{}）。安装目录：{}",
-            chk.total,
-            chk.total,
-            dir.display()
+        CheckState::Applied => {
+            let targets = env::connection_targets();
+            Ok(format!(
+                "补丁已生效（{}/{}）。\n连接地址：{}\n安装目录：{}",
+                chk.total,
+                chk.total,
+                if targets.is_empty() {
+                    "未找到可用 IPv4 地址".to_string()
+                } else {
+                    targets.join(" 或 ")
+                },
+                dir.display()
+            ))
+        }
+        CheckState::NotApplied if !detail.is_empty() => Err(format!(
+            "计划任务已执行（退出码 {code}），但补丁未生效。\n{detail}"
         )),
         CheckState::NotApplied => Err(format!(
             "计划任务已执行（退出码 {code}），但补丁未生效。请查看详情或重试。"
