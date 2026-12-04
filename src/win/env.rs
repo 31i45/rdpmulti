@@ -375,7 +375,7 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
     }
     // 账户已存在时允许通过“准备远程账户”重置密码，解决忘记密码/旧密码失效后无法登录的问题。
     if existed && !password.is_empty() {
-        if !created {
+        if !is_ours {
             return Err(format!(
                 "账户 {name} 已存在且不是本工具创建的，拒绝修改它的密码。"
             ));
@@ -476,6 +476,14 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
     // 状态文件可能被改写；删除配置文件前必须重新校验，避免 .. / 空名把 Users 目录带走。
     validate_account_name(&name)
         .map_err(|e| format!("状态文件记录的账户名无效（{name:?}）：{e}"))?;
+    if std::env::var("USERNAME")
+        .ok()
+        .is_some_and(|me| me.eq_ignore_ascii_case(&name))
+    {
+        return Err(format!(
+            "拒绝清理当前正在使用的账户 {name}；请换一个管理员账户运行后再试。"
+        ));
+    }
     let users_root =
         std::path::PathBuf::from(std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into()))
             .join("Users");
@@ -498,6 +506,7 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
 
     let mut errors = Vec::new();
     let mut leftovers = Vec::new();
+    let mut profile_stuck = false;
     if created {
         progress("注销该账户的所有会话");
         let _ = sys::logoff_user_sessions(&name);
@@ -519,20 +528,12 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
                 }
             }
         }
-
-        progress("删除本地账户");
-        if sys::user_exists(&name) {
-            if let Err(e) = sys::delete_user(&name) {
-                errors.push(format!("删除账户 {name} 失败：{e}"));
-            }
-        }
-        // 账户删除后会话可能短暂残留，强制删目录前再踢一次，避免文件仍被占用。
+        // 会话可能短暂残留，强制删目录前再踢一次，避免文件仍被占用。
         let _ = sys::logoff_user_sessions(&name);
         let _ = sys::wait_until(Duration::from_secs(5), || !sys::user_has_sessions(&name));
-
         if profile.exists() {
             progress("接管并删除残留配置目录");
-            if let Err(e) = sys::remove_dir_force(&profile) {
+            if let Err(e) = sys::remove_dir_force(&profile, Some(&name)) {
                 let prefix = if profile_err.is_empty() {
                     String::new()
                 } else {
@@ -544,17 +545,34 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
                 ));
             }
         }
-        if let Some(sid) = &sid {
-            let _ = sys::reg_delete_tree(
-                windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
-                &sys::profile_list_key(sid),
-            );
+
+        // 目录仍存在时保留账户和 ProfileList；否则下次同名账户登录会碰到
+        // “有目录、没 ACL、没注册表项”的坏状态，表现成密码错误/无法登录。
+        profile_stuck = profile.exists();
+        if profile_stuck {
+            errors.push(format!(
+                "配置目录 {} 仍有残留，已保留账户 {name}；关闭占用后再次清理。",
+                profile.display()
+            ));
+        } else {
+            progress("删除本地账户");
+            if sys::user_exists(&name) {
+                if let Err(e) = sys::delete_user(&name) {
+                    errors.push(format!("删除账户 {name} 失败：{e}"));
+                }
+            }
+            if let Some(sid) = &sid {
+                let _ = sys::reg_delete_tree(
+                    windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+                    &sys::profile_list_key(sid),
+                );
+            }
         }
     } else {
         progress("该账户不是本工具创建的，保留账户本身");
     }
 
-    if state.added_to_group == Some(true) && sys::user_exists(&name) {
+    if state.added_to_group == Some(true) && sys::user_exists(&name) && !profile_stuck {
         let sid_matches = match &state.added_to_group_sid {
             Some(sid) => sys::account_sid_string(&name).ok().as_deref() == Some(sid.as_str()),
             // 旧状态没有 SID；只有确认账户由本工具创建时才敢移除组关系。

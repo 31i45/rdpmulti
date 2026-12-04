@@ -395,7 +395,7 @@ pub fn create_user(name: &str, password: &str, comment: &str) -> Result<(), Stri
     };
     // 立即擦除密码副本
     for b in pass_w.iter_mut() {
-        *b = 0;
+        unsafe { std::ptr::write_volatile(b, 0) };
     }
     if rc != NERR_Success {
         return Err(format!(
@@ -422,7 +422,7 @@ pub fn set_user_password(name: &str, password: &str) -> Result<(), String> {
         )
     };
     for b in pass_w.iter_mut() {
-        *b = 0;
+        unsafe { std::ptr::write_volatile(b, 0) };
     }
     if rc != NERR_Success {
         return Err(format!(
@@ -622,41 +622,50 @@ pub fn profile_list_key(sid: &str) -> String {
 }
 
 /// 配置目录可能被旧 ACL（只有原用户有权限）或残留进程占住。
-/// 先接管所有权、重置并重建 ACL，再重试删除；用于“清理环境”的兜底。
-pub fn remove_dir_force(path: &Path) -> Result<(), String> {
+/// 先普通删除；失败才接管所有权、重置 ACL 并重试。用于“清理环境”的兜底。
+pub fn remove_dir_force(path: &Path, restore_user: Option<&str>) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     if !path.exists() {
         return Ok(());
     }
-    let takeown = std::process::Command::new("takeown")
-        .arg("/f")
+    // 只接受普通目录，绝不跟随重解析点。
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+        Ok(_) => return Err(format!("拒绝删除重解析点：{}", path.display())),
+        Err(e) => return Err(format!("读取目录属性失败：{e}")),
+    }
+    if std::fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+
+    let icacls = system32_path("icacls.exe");
+    // /L 只作用于链接本身，避免通过 junction 改到其它目录；/C 允许部分文件失败后继续。
+    let _ = std::process::Command::new(&icacls)
         .arg(path)
-        .args(["/a", "/r", "/d", "y"])
+        .args(["/setowner", "*S-1-5-32-544", "/T", "/C", "/L"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let _ = takeown;
-
-    let reset = std::process::Command::new("icacls")
+    let _ = std::process::Command::new(&icacls)
         .arg(path)
         .args(["/reset", "/T", "/C", "/L"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let _ = reset;
-    let grant = std::process::Command::new("icacls")
+    let _ = std::process::Command::new(&icacls)
         .arg(path)
         .args([
-            "/inheritance:r",
             "/grant:r",
             "*S-1-5-18:F",
             "*S-1-5-32-544:F",
+            "*S-1-5-32-545:RX",
             "/T",
             "/C",
             "/L",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let _ = grant;
 
     let mut last = String::new();
     for attempt in 0..3 {
@@ -671,6 +680,16 @@ pub fn remove_dir_force(path: &Path) -> Result<(), String> {
         }
     }
     if path.exists() {
+        // 删除失败时把账户的访问权还回去，避免目录留下却无法再次登录。
+        if let Some(user) = restore_user {
+            let _ = std::process::Command::new(&icacls)
+                .arg(path)
+                .args(["/grant:r"])
+                .arg(format!("{user}:F"))
+                .args(["/T", "/C", "/L"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
         return Err(format!(
             "目录仍被占用或权限不足（{last}）；请关闭占用该目录的程序后重试"
         ));
