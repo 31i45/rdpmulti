@@ -1,0 +1,779 @@
+//! Windows 系统能力：注册表、服务、本地账户、用户配置文件、会话、防火墙、网络地址。
+//!
+//! 新代码统一使用 `windows` crate 的 COM/NetAPI；读取类的小接口沿用项目已有的
+//! `windows-sys` 调用，避免两套抽象重复。
+
+use std::ffi::c_void;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows::core::{BSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{LocalFree, HLOCAL, VARIANT_FALSE, VARIANT_TRUE};
+use windows::Win32::NetworkManagement::NetManagement::{
+    NERR_Success, NERR_UserNotFound, NetApiBufferFree, NetLocalGroupAddMembers,
+    NetLocalGroupGetMembers, NetUserAdd, NetUserDel, NetUserGetInfo, LOCALGROUP_MEMBERS_INFO_3,
+    UF_DONT_EXPIRE_PASSWD, UF_SCRIPT, USER_ACCOUNT_FLAGS, USER_INFO_1, USER_PRIV_USER,
+};
+use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, INetFwRule, NetFwPolicy2};
+use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+use windows::Win32::Security::{LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_VALUE_TYPE,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSLogoffSession, WTSQuerySessionInformationW,
+    WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+    StartServiceW, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP,
+    SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn pwstr_text(p: PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { p.to_string().unwrap_or_default() }
+}
+
+fn win_err(ctx: &str, code: u32) -> String {
+    format!("{ctx} 失败（Win32 错误 {code}）")
+}
+
+pub fn last_error(ctx: &str) -> String {
+    unsafe {
+        let code = windows::Win32::Foundation::GetLastError().0;
+        win_err(ctx, code)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 注册表
+// ---------------------------------------------------------------------------
+
+fn open_key(root: HKEY, sub: &str, access: REG_SAM_FLAGS) -> Option<HKEY> {
+    let sub_w = wide(sub);
+    let mut key = HKEY::default();
+    let rc = unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), access, &mut key) };
+    (rc.0 == 0).then_some(key)
+}
+
+pub fn reg_read_u32(root: HKEY, sub: &str, name: &str) -> Option<u32> {
+    let key = open_key(root, sub, KEY_READ)?;
+    let name_w = wide(name);
+    let mut kind = REG_VALUE_TYPE(0);
+    let mut size = 4u32;
+    let mut value = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(&mut value as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    (rc.0 == 0 && kind == REG_DWORD && size == 4).then_some(value)
+}
+
+pub fn reg_write_u32(root: HKEY, sub: &str, name: &str, value: u32) -> Result<(), String> {
+    let sub_w = wide(sub);
+    let mut key = HKEY::default();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        )
+    };
+    if rc.0 != 0 {
+        return Err(win_err("打开注册表项", rc.0));
+    }
+    let name_w = wide(name);
+    let data = value.to_le_bytes();
+    let rc = unsafe {
+        RegSetValueExW(
+            key,
+            PCWSTR(name_w.as_ptr()),
+            Some(0),
+            REG_DWORD,
+            Some(&data),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if rc.0 != 0 {
+        return Err(win_err("写入注册表值", rc.0));
+    }
+    Ok(())
+}
+
+pub fn reg_delete_tree(root: HKEY, sub: &str) -> Result<(), String> {
+    let sub_w = wide(sub);
+    let rc = unsafe { RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr())) };
+    if rc.0 != 0 {
+        return Err(win_err("删除注册表项", rc.0));
+    }
+    Ok(())
+}
+
+pub fn ts_key() -> &'static str {
+    r"SYSTEM\CurrentControlSet\Control\Terminal Server"
+}
+
+pub fn read_deny_ts() -> Option<u32> {
+    reg_read_u32(HKEY_LOCAL_MACHINE, ts_key(), "fDenyTSConnections")
+}
+
+pub fn write_deny_ts(value: u32) -> Result<(), String> {
+    reg_write_u32(HKEY_LOCAL_MACHINE, ts_key(), "fDenyTSConnections", value)
+}
+
+pub fn read_rdp_port() -> u16 {
+    reg_read_u32(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp",
+        "PortNumber",
+    )
+    .and_then(|v| u16::try_from(v).ok())
+    .filter(|v| *v != 0)
+    .unwrap_or(3389)
+}
+
+pub fn apps_use_light_theme() -> bool {
+    reg_read_u32(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    )
+    .unwrap_or(1)
+        != 0
+}
+
+// ---------------------------------------------------------------------------
+// 服务
+// ---------------------------------------------------------------------------
+
+pub fn service_status(name: &str) -> Option<(u32, u32)> {
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).ok()?;
+        let name_w = wide(name);
+        let svc = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS).ok();
+        let mut out = None;
+        if let Some(svc) = svc {
+            let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
+            let mut needed = 0u32;
+            let ok = QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed);
+            if ok.is_ok() {
+                let status = &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS);
+                out = Some((status.dwCurrentState.0, status.dwProcessId));
+            }
+            let _ = CloseServiceHandle(svc);
+        }
+        let _ = CloseServiceHandle(scm);
+        out
+    }
+}
+
+pub fn service_running(name: &str) -> bool {
+    service_status(name)
+        .is_some_and(|(s, _)| s == windows::Win32::System::Services::SERVICE_RUNNING.0)
+}
+
+pub fn start_service(name: &str) -> Result<(), String> {
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+            .map_err(|_| last_error("打开服务管理器"))?;
+        let name_w = wide(name);
+        let svc = OpenServiceW(
+            scm,
+            PCWSTR(name_w.as_ptr()),
+            SERVICE_START | SERVICE_QUERY_STATUS,
+        )
+        .map_err(|_| last_error("打开服务"))?;
+        let rc = StartServiceW(svc, None);
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+        // 1056 = 服务已在运行
+        if let Err(e) = rc {
+            if e.code().0 as u32 != 1056 {
+                return Err(format!("启动 {name} 失败（Win32 错误 {}）", e.code().0));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn stop_service(name: &str) -> Result<(), String> {
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+            .map_err(|_| last_error("打开服务管理器"))?;
+        let name_w = wide(name);
+        let svc = OpenServiceW(
+            scm,
+            PCWSTR(name_w.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        )
+        .map_err(|_| last_error("打开服务"))?;
+        let mut status = SERVICE_STATUS::default();
+        let rc = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+        if let Err(e) = rc {
+            // 1062 = 服务未启动
+            if e.code().0 as u32 != 1062 {
+                return Err(format!("停止 {name} 失败（Win32 错误 {}）", e.code().0));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn restart_service(name: &str) -> Result<(), String> {
+    stop_service(name)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if service_status(name)
+            .is_some_and(|(s, _)| s == windows::Win32::System::Services::SERVICE_STOPPED.0)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    start_service(name)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if service_running(name) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(format!("{name} 未能在 20 秒内进入运行状态"))
+}
+
+pub fn is_port_listening(port: u16) -> bool {
+    // 与 host.rs 相同的 GetExtendedTcpTable 逻辑；端口按网络字节序存放。
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
+    let mut size = 0u32;
+    unsafe {
+        GetExtendedTcpTable(null_mut(), &mut size, 0, 2, 0, 0);
+    }
+    if size == 0 {
+        return false;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe { GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut size, 0, 2, 0, 0) };
+    if rc != 0 || buf.len() < 4 {
+        return false;
+    }
+    let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    for i in 0..count {
+        let off = 4 + i * 20;
+        if off + 20 > buf.len() {
+            break;
+        }
+        let raw = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
+        let p = (((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF)) as u16;
+        if p == port {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 本地账户与用户配置文件
+// ---------------------------------------------------------------------------
+
+pub fn user_exists(name: &str) -> bool {
+    unsafe {
+        let name_w = wide(name);
+        let mut buf: *mut u8 = null_mut();
+        let rc = NetUserGetInfo(PCWSTR::null(), PCWSTR(name_w.as_ptr()), 1, &mut buf);
+        if !buf.is_null() {
+            let _ = NetApiBufferFree(Some(buf as *const c_void));
+        }
+        rc == NERR_Success
+    }
+}
+
+pub fn user_comment(name: &str) -> Option<String> {
+    unsafe {
+        let name_w = wide(name);
+        let mut buf: *mut u8 = null_mut();
+        let rc = NetUserGetInfo(PCWSTR::null(), PCWSTR(name_w.as_ptr()), 1, &mut buf);
+        if rc != NERR_Success || buf.is_null() {
+            return None;
+        }
+        let info = &*(buf as *const USER_INFO_1);
+        let text = pwstr_text(info.usri1_comment);
+        let _ = NetApiBufferFree(Some(buf as *const c_void));
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+pub fn create_user(name: &str, password: &str, comment: &str) -> Result<(), String> {
+    let mut name_w = wide(name);
+    let mut pass_w = wide(password);
+    let mut comment_w = wide(comment);
+    let mut info = USER_INFO_1 {
+        usri1_name: PWSTR(name_w.as_mut_ptr()),
+        usri1_password: PWSTR(pass_w.as_mut_ptr()),
+        usri1_password_age: 0,
+        usri1_priv: USER_PRIV_USER,
+        usri1_home_dir: PWSTR::null(),
+        usri1_comment: PWSTR(comment_w.as_mut_ptr()),
+        usri1_flags: USER_ACCOUNT_FLAGS(UF_SCRIPT.0 | UF_DONT_EXPIRE_PASSWD.0),
+        usri1_script_path: PWSTR::null(),
+    };
+    let mut parm_err = 0u32;
+    let rc = unsafe {
+        NetUserAdd(
+            PCWSTR::null(),
+            1,
+            &mut info as *mut _ as *const u8,
+            Some(&mut parm_err),
+        )
+    };
+    // 立即擦除密码副本
+    for b in pass_w.iter_mut() {
+        *b = 0;
+    }
+    if rc != NERR_Success {
+        return Err(format!(
+            "创建本地账户 {name} 失败（NetAPI 错误 {rc}；常见原因是密码不满足本地密码策略）"
+        ));
+    }
+    Ok(())
+}
+
+pub fn delete_user(name: &str) -> Result<(), String> {
+    let name_w = wide(name);
+    let rc = unsafe { NetUserDel(PCWSTR::null(), PCWSTR(name_w.as_ptr())) };
+    if rc != NERR_Success && rc != NERR_UserNotFound {
+        return Err(format!("删除本地账户 {name} 失败（NetAPI 错误 {rc}）"));
+    }
+    Ok(())
+}
+
+pub fn remote_desktop_group() -> Result<String, String> {
+    unsafe {
+        let mut sid = PSID::default();
+        ConvertStringSidToSidW(PCWSTR(wide("S-1-5-32-555").as_ptr()), &mut sid)
+            .map_err(|_| last_error("解析 Remote Desktop Users SID"))?;
+
+        let mut name_len = 0u32;
+        let mut domain_len = 0u32;
+        let mut use_type = SID_NAME_USE::default();
+        let _ = LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR::null()),
+            &mut name_len,
+            Some(PWSTR::null()),
+            &mut domain_len,
+            &mut use_type,
+        );
+        if name_len == 0 {
+            let _ = LocalFree(Some(HLOCAL(sid.0)));
+            return Err(last_error("查询 Remote Desktop Users 本地化组名"));
+        }
+        let mut name_buf = vec![0u16; name_len as usize];
+        let mut domain_buf = vec![0u16; domain_len as usize];
+        let rc = LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR(name_buf.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain_buf.as_mut_ptr())),
+            &mut domain_len,
+            &mut use_type,
+        );
+        let _ = LocalFree(Some(HLOCAL(sid.0)));
+        if rc.is_err() {
+            return Err(last_error("查询 Remote Desktop Users 本地化组名"));
+        }
+        name_buf.truncate(name_len as usize);
+        Ok(String::from_utf16_lossy(&name_buf))
+    }
+}
+
+pub fn add_to_group(group: &str, user: &str) -> Result<(), String> {
+    let mut group_w = wide(group);
+    let mut user_w = wide(user);
+    let info = LOCALGROUP_MEMBERS_INFO_3 {
+        lgrmi3_domainandname: PWSTR(user_w.as_mut_ptr()),
+    };
+    let rc = unsafe {
+        NetLocalGroupAddMembers(
+            PCWSTR::null(),
+            PCWSTR(group_w.as_mut_ptr()),
+            3,
+            &info as *const _ as *const u8,
+            1,
+        )
+    };
+    // 1378 = 已是组成员
+    if rc != NERR_Success && rc != 1378 {
+        return Err(format!("将 {user} 加入 {group} 失败（NetAPI 错误 {rc}）"));
+    }
+    Ok(())
+}
+
+pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
+    let group_w = wide(group);
+    let mut buf: *mut u8 = null_mut();
+    let mut read = 0u32;
+    let mut total = 0u32;
+    let rc = unsafe {
+        NetLocalGroupGetMembers(
+            PCWSTR::null(),
+            PCWSTR(group_w.as_ptr()),
+            3,
+            &mut buf,
+            u32::MAX,
+            &mut read,
+            &mut total,
+            None,
+        )
+    };
+    if rc != NERR_Success || buf.is_null() {
+        return Err(format!("读取 {group} 成员失败（NetAPI 错误 {rc}）"));
+    }
+    let members = unsafe {
+        std::slice::from_raw_parts(buf as *const LOCALGROUP_MEMBERS_INFO_3, read as usize)
+    };
+    let found = members.iter().any(|m| {
+        let name = pwstr_text(m.lgrmi3_domainandname);
+        name.eq_ignore_ascii_case(user)
+            || name
+                .rsplit_once('\\')
+                .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(user))
+    });
+    unsafe {
+        let _ = NetApiBufferFree(Some(buf as *const c_void));
+    }
+    Ok(found)
+}
+
+/// 账户名 → SID 字符串（S-1-5-21-...）。
+pub fn account_sid_string(name: &str) -> Result<String, String> {
+    unsafe {
+        let name_w = wide(name);
+        let mut sid_len = 0u32;
+        let mut domain_len = 0u32;
+        let mut use_type = SID_NAME_USE::default();
+        let _ = LookupAccountNameW(
+            PCWSTR::null(),
+            PCWSTR(name_w.as_ptr()),
+            None,
+            &mut sid_len,
+            None,
+            &mut domain_len,
+            &mut use_type,
+        );
+        if sid_len == 0 {
+            return Err(last_error("查询账户 SID"));
+        }
+        let mut sid_buf = vec![0u8; sid_len as usize];
+        let mut domain_buf = vec![0u16; domain_len as usize];
+        let sid = PSID(sid_buf.as_mut_ptr() as *mut c_void);
+        LookupAccountNameW(
+            PCWSTR::null(),
+            PCWSTR(name_w.as_ptr()),
+            Some(sid),
+            &mut sid_len,
+            Some(PWSTR(domain_buf.as_mut_ptr())),
+            &mut domain_len,
+            &mut use_type,
+        )
+        .map_err(|_| last_error("查询账户 SID"))?;
+
+        let mut string_sid = PWSTR::null();
+        windows::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut string_sid)
+            .map_err(|_| last_error("转换 SID 字符串"))?;
+        let text = pwstr_text(string_sid);
+        let _ = LocalFree(Some(HLOCAL(string_sid.0 as *mut c_void)));
+        Ok(text)
+    }
+}
+
+pub fn profile_dir(name: &str) -> PathBuf {
+    let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+    PathBuf::from(drive).join("Users").join(name)
+}
+
+pub fn profile_list_key(sid: &str) -> String {
+    format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}")
+}
+
+type FnDeleteProfileW = unsafe extern "system" fn(*const u16, *const u16, *const u16) -> i32;
+
+pub fn delete_profile(sid: &str, path: &Path) -> Result<(), String> {
+    unsafe {
+        let lib = LoadLibraryW(PCWSTR(wide("userenv.dll").as_ptr()))
+            .map_err(|_| last_error("加载 userenv.dll"))?;
+        let proc = GetProcAddress(lib, windows::core::s!("DeleteProfileW"))
+            .ok_or_else(|| "userenv.dll 缺少 DeleteProfileW".to_string())?;
+        let f: FnDeleteProfileW = std::mem::transmute(proc);
+        let sid_w = wide(sid);
+        let path_w = wide(&path.to_string_lossy());
+        let rc = f(sid_w.as_ptr(), path_w.as_ptr(), null());
+        if rc == 0 {
+            return Err(last_error("删除用户配置文件"));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 会话
+// ---------------------------------------------------------------------------
+
+pub fn logoff_user_sessions(name: &str) -> Result<usize, String> {
+    let mut info: *mut WTS_SESSION_INFOW = null_mut();
+    let mut count = 0u32;
+    let ok = unsafe {
+        WTSEnumerateSessionsW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
+    };
+    if ok.is_err() || info.is_null() {
+        return Ok(0);
+    }
+    let sessions = unsafe { std::slice::from_raw_parts(info, count as usize) };
+    let mut ids = Vec::new();
+    for s in sessions {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        let rc = unsafe {
+            WTSQuerySessionInformationW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                s.SessionId,
+                WTSUserName,
+                &mut buf,
+                &mut bytes,
+            )
+        };
+        if rc.is_ok() && !buf.is_null() {
+            let user = pwstr_text(buf);
+            unsafe { WTSFreeMemory(buf.0 as *mut c_void) };
+            if user.eq_ignore_ascii_case(name) {
+                ids.push(s.SessionId);
+            }
+        }
+    }
+    unsafe { WTSFreeMemory(info as *mut c_void) };
+    for id in &ids {
+        let _ = unsafe { WTSLogoffSession(Some(WTS_CURRENT_SERVER_HANDLE), *id, false) };
+    }
+    Ok(ids.len())
+}
+
+pub fn user_has_sessions(name: &str) -> bool {
+    let mut info: *mut WTS_SESSION_INFOW = null_mut();
+    let mut count = 0u32;
+    let ok = unsafe {
+        WTSEnumerateSessionsW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
+    };
+    if ok.is_err() || info.is_null() {
+        return false;
+    }
+    let sessions = unsafe { std::slice::from_raw_parts(info, count as usize) };
+    let mut found = false;
+    for s in sessions {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        let rc = unsafe {
+            WTSQuerySessionInformationW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                s.SessionId,
+                WTSUserName,
+                &mut buf,
+                &mut bytes,
+            )
+        };
+        if rc.is_ok() && !buf.is_null() {
+            let user = pwstr_text(buf);
+            unsafe { WTSFreeMemory(buf.0 as *mut c_void) };
+            if user.eq_ignore_ascii_case(name) {
+                found = true;
+                break;
+            }
+        }
+    }
+    unsafe { WTSFreeMemory(info as *mut c_void) };
+    found
+}
+
+// ---------------------------------------------------------------------------
+// 防火墙
+// ---------------------------------------------------------------------------
+
+fn firewall_policy() -> Result<INetFwPolicy2, String> {
+    unsafe {
+        CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)
+            .map_err(|e| format!("连接 Windows 防火墙失败（HRESULT 0x{:08X}）", e.code().0))
+    }
+}
+
+fn firewall_rule(policy: &INetFwPolicy2, name: &str) -> Result<INetFwRule, String> {
+    unsafe {
+        let rules = policy
+            .Rules()
+            .map_err(|e| format!("读取防火墙规则失败（0x{:08X}）", e.code().0))?;
+        rules
+            .Item(&BSTR::from(name))
+            .map_err(|_| format!("防火墙规则不存在：{name}"))
+    }
+}
+
+pub fn firewall_rule_enabled(name: &str) -> Option<bool> {
+    let policy = firewall_policy().ok()?;
+    let rule = firewall_rule(&policy, name).ok()?;
+    let enabled = unsafe { rule.Enabled().ok()? };
+    Some(enabled == VARIANT_TRUE)
+}
+
+pub fn set_firewall_rule(name: &str, enabled: bool) -> Result<(), String> {
+    let policy = firewall_policy()?;
+    let rule = firewall_rule(&policy, name)?;
+    unsafe {
+        rule.SetEnabled(if enabled { VARIANT_TRUE } else { VARIANT_FALSE })
+            .map_err(|e| format!("设置防火墙规则 {name} 失败（0x{:08X}）", e.code().0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 网络地址 / 系统信息
+// ---------------------------------------------------------------------------
+
+pub fn local_ipv4_addresses() -> Vec<String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 0u32;
+    unsafe {
+        GetAdaptersAddresses(AF_INET.0 as u32, flags, None, None, &mut size);
+    }
+    if size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe {
+        GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    unsafe {
+        while !cur.is_null() {
+            let mut ua = (*cur).FirstUnicastAddress;
+            while !ua.is_null() {
+                let sa = (*ua).Address.lpSockaddr;
+                if !sa.is_null() && (*sa).sa_family.0 == AF_INET.0 {
+                    let sin = &*(sa as *const SOCKADDR_IN);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                    if !ip.is_loopback() && !ip.is_link_local() {
+                        out.push(ip.to_string());
+                    }
+                }
+                ua = (*ua).Next;
+            }
+            cur = (*cur).Next;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into())
+}
+
+pub fn acl_restrict(dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("icacls")
+        .arg(dir)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg("*S-1-5-18:(OI)(CI)F")
+        .arg("*S-1-5-32-544:(OI)(CI)F")
+        .arg("*S-1-5-32-545:(OI)(CI)RX")
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("调用 icacls 失败：{e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "收紧目录 ACL 失败（icacls 退出码 {:?}）",
+            status.code()
+        ));
+    }
+    Ok(())
+}
+
+pub fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut f: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if f() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reg_round_trip_in_hkcu() {
+        let sub = r"Software\rdpmulti\selftest";
+        let _ = reg_delete_tree(HKEY_CURRENT_USER, sub);
+        reg_write_u32(HKEY_CURRENT_USER, sub, "v", 7).unwrap();
+        assert_eq!(reg_read_u32(HKEY_CURRENT_USER, sub, "v"), Some(7));
+        reg_delete_tree(HKEY_CURRENT_USER, sub).unwrap();
+    }
+
+    #[test]
+    fn profile_path_is_under_users() {
+        assert!(profile_dir("rdp_test").ends_with(r"Users\rdp_test"));
+    }
+}

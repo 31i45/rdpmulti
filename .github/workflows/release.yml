@@ -22,7 +22,7 @@ jobs:
         shell: pwsh
 
       - name: 构建
-        run: cargo build --release
+        run: cargo build --release --bin rdpmulti
         shell: pwsh
 
       - name: 打包
@@ -30,10 +30,9 @@ jobs:
         run: |
           $tag = '${{ github.ref_name }}'
           $stage = "dist/rdpmulti-$tag-win-x64"
-          New-Item -ItemType Directory -Force -Path $stage, "$stage/scripts" | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/rdpmulti.exe $stage
           Copy-Item README.md, README.zh-CN.md, CHANGELOG.md, DISCLAIMER.md, LICENSE $stage
-          Copy-Item scripts/install.ps1, scripts/prepare-env.ps1 "$stage/scripts"
           Copy-Item docs "$stage/docs" -Recurse
           $zip = "dist/rdpmulti-$tag-win-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip

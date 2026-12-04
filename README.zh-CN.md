@@ -8,11 +8,31 @@
 
 > 设计与定位细节见 [实施计划](docs/implementation-plan.md)。使用前请阅读 [免责声明](DISCLAIMER.md)。
 
+## 图形界面（推荐）
+
+从 [Releases](https://github.com/31i45/rdpmulti/releases) 下载 `rdpmulti.exe`，双击即可。**不再需要 PowerShell 脚本**，安装、准备账户、启用、检查、清理和卸载都在窗口内完成。
+
+- 启动时请求管理员权限（UAC），因为配置远程桌面和读取系统进程需要管理员。
+- 状态总览：系统、兼容性、远程服务、多会话补丁、程序安装、开机自动应用六项一目了然。
+- 一键启用：自动完成定位、部署、以 SYSTEM 身份应用补丁和回读校验。
+- 远程账户：创建带密码的专用账户、加入 Remote Desktop Users、开启 RDP 与防火墙；用完可一键清理并还原改动。
+- 操作日志与详情：每一步都有记录，失败时给出可读原因。
+- 原生 Win11 视觉：标准窗口、DWM 圆角与深浅色适配，Direct2D/DirectWrite 自绘，无 WebView、无运行时依赖。
+
+> 程序暂未签名，首次运行可能出现 SmartScreen「未知发布者」提示。这是未签名程序的正常现象；请只从本项目 Releases 下载，并核对发布页的 SHA-256。
+
+### 透明度
+
+- 项目本身开源，所有行为都可以在源码中核对。
+- **没有自动更新，没有遥测，没有后台联网**。
+- 只有「一键启用」在缺少有效计划时才访问微软符号服务器 `msdl.microsoft.com`，用于下载与当前系统 `termsrv.dll` 匹配的 PDB；其余操作零网络。
+- GUI 不调用、不生成、不替换任何 PowerShell 脚本，不存在“脚本被悄悄换掉”的环节。
+
 ## 使用前须知
 
 - 仅用于你**自有或已获授权**的设备。它会改变系统默认的远程会话限制，属于非官方支持的修改。
-- 系统更新后 `termsrv.dll` 会变化，需要重新生成计划；旧计划会被安全拒绝，不会误写。
-- 建议先用一个**测试账户**验证（可用 `scripts\prepare-env.ps1` 一键准备），确认符合预期后再用于日常账户。
+- 系统更新后 `termsrv.dll` 会变化，需要重新生成计划；旧计划会被安全拒绝，不会误写。GUI 的「一键启用」会自动重新定位。
+- 建议先用一个**测试账户**验证，确认符合预期后再用于日常账户。
 - 随时可回滚：`Restart-Service TermService` 会重建服务进程，补丁立即消失；彻底移除见「卸载与恢复」。
 
 ## 能力与边界
@@ -21,7 +41,7 @@
 - 控制台保留：远程连接不会顶掉本机登录的会话。
 - 磁盘零改动：`termsrv.dll` 的 SHA-256 在应用前后完全一致。
 - 支持：Windows 11 客户端 x64（专业版、企业版、教育版、专业教育版、专业工作站版）。补丁点按本机 build 动态定位，不维护版本表，Windows 11 各版本均可适配。
-- 不支持：同一账户多会话、家庭版、Windows 10（锚点未验证，`resolve` 会明确拒绝）、Windows Server（会话策略不同）、ARM64/x86。
+- 不支持：同一账户多会话、家庭版、Windows 10（锚点未验证，定位会明确拒绝）、Windows Server（会话策略不同）、ARM64/x86。
 
 ## 支持范围
 
@@ -29,16 +49,16 @@
 | --- | --- |
 | 系统 | Windows 11 客户端 x64（专业版、企业版、教育版、专业教育版、专业工作站版；家庭版除外） |
 | 实测 | Windows 11 企业版 26300.9974 / `termsrv.dll` 10.0.26100.9949 |
-| 未纳入 | Windows 10（`resolve` 拒绝并提示 `build_not_verified`）、Windows Server、ARM64/x86 |
-| 权限 | `resolve` 普通用户；`check` 管理员；`apply` SYSTEM |
-| 网络 | `resolve` 可选联网取 PDB；`check` / `apply` 零网络 |
+| 未纳入 | Windows 10（定位时拒绝并提示 `build_not_verified`）、Windows Server、ARM64/x86 |
+| 权限 | GUI 以管理员运行；`apply` 由 SYSTEM 开机任务执行 |
+| 网络 | 仅「一键启用」在需要时访问微软符号服务器；检查与应用零网络 |
 | 版本适配 | 运行时识别本机 build / 架构 / 版本；按本机 PDB 符号定位，无符号时改用特征扫描，两路都无法确认即拒绝 |
 
 ## 工作原理
 
-`resolve` 在 `termsrv.dll` 的 `.text` 中定位 4 个策略点：PDB 符号为主，特征扫描为回退，两路结果不一致时拒绝。定位结果会校验补丁点未被重定位覆盖，并连同二进制指纹写入 `plan.json`。
+定位阶段在 `termsrv.dll` 的 `.text` 中寻找 4 个策略点：PDB 符号为主，特征扫描为回退，两路结果不一致时拒绝。定位结果会校验补丁点未被重定位覆盖，并连同二进制指纹写入 `plan.json`。
 
-`apply` 以 SYSTEM 身份读取计划，逐项核对原始字节，挂起目标进程线程后写入并回读；任何一步失败即逆序回滚。
+应用阶段以 SYSTEM 身份读取计划，逐项核对原始字节，挂起目标进程线程后写入并回读；任何一步失败即逆序回滚。
 
 | 门 | 符号 | 作用 |
 | --- | --- | --- |
@@ -47,129 +67,71 @@
 | `max_sessions` | `CSLQuery::GetMaxSessions` | 启动期会话上限设为 255 |
 | `def_policy` | `CDefPolicy::Query` 的拒绝分支 | 连接时不再按 `InUse >= MaxAllowed` 拒绝 |
 
-## 前置条件
+## 快速开始
 
-在目标机上按顺序确认三件事。缺任何一项，补丁打上了也连不进来。
+### 1. 获取程序
 
-### 1. 系统可用
+从 [Releases](https://github.com/31i45/rdpmulti/releases) 下载并解压，得到单个 `rdpmulti.exe`。也可以按「从源码构建」自行生成。
 
-先在目标机得到 `rdpmulti.exe`：按「[从源码构建](#从源码构建)」生成 `target\release\rdpmulti.exe`（已有他人构建的同架构二进制也可直接使用）。
+### 2. 启动
 
-管理员 PowerShell 中跑一次体检（此时还没有计划也没关系，主机行会给出结论）：
+双击 `rdpmulti.exe`，在 UAC 提示中选择「是」。窗口打开后会读取本机状态：
 
-```powershell
-.\target\release\rdpmulti.exe check
-```
-
-`主机` 行出现 `✓ 支持（客户端版 · …）` 才继续；显示 `✗` 时按提示处理（Server / 家庭版 / 非 x64 / 系统版本过低均不支持）。此时还没有计划，退出码为 `2`、`模块` 行提示缺少 plan.json，属于正常现象。
-
-### 2. 开启远程桌面
-
-推荐用图形界面：`设置 → 系统 → 远程桌面 → 打开`。
-
-等价的 PowerShell（管理员）：
-
-```powershell
-Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections -Value 0 -Type DWord
-Enable-NetFirewallRule -Name RemoteDesktop-UserMode-In-TCP
-Enable-NetFirewallRule -Name RemoteDesktop-UserMode-In-UDP
-Restart-Service TermService -Force
-```
-
-确认监听（默认端口 3389；若改过端口，从注册表读取后替换）：
-
-```powershell
-(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' PortNumber).PortNumber
-Get-NetTCPConnection -LocalPort 3389 -State Listen
-qwinsta      # 应出现 rdp-tcp … 侦听
-```
+- **系统**：系统版本、架构与支持结论。
+- **兼容性**：当前 `termsrv.dll` 是否已适配。
+- **远程服务**：TermService 是否运行。
+- **多会话补丁**：4 个策略点当前生效数量。
+- **程序安装**：是否已安装到 `C:\Program Files\rdpmulti`。
+- **开机自动应用**：SYSTEM 开机任务是否已注册。
 
 ### 3. 准备远程账户
 
-- 必须**有密码**的本地账户；远程登录不能是空密码。
-- 加入 `Remote Desktop Users` 组（按 SID 操作，避免系统语言差异）：
+点击「准备远程账户」，输入账户名和密码（默认账户名 `rdp_test`）。确认后程序会：
+
+- 创建本地账户并加入 Remote Desktop Users（按 SID，避免系统语言差异）。
+- 开启远程桌面（`fDenyTSConnections=0`）并放通 RDP 防火墙规则。
+- 必要时启动或重启 TermService。
+- 记录首次开关状态到 `%ProgramData%\rdpmulti\prepare-state.json`，供清理时精确还原。
+- 显示可连接的 `IP:端口`。请从**另一台设备**连接，不要用 localhost。
+
+如果 TermService 被重启，之前的内存补丁会失效；重新点「一键启用」即可。
+
+### 4. 一键启用
+
+点击「一键启用」，程序会依次：
+
+1. 识别当前主机，确认系统在支持范围内。
+2. 若计划缺失或与当前 `termsrv.dll` 不匹配，自动定位补丁点（必要时访问微软符号服务器）。
+3. 部署到 `C:\Program Files\rdpmulti`，收紧目录 ACL，注册 SYSTEM 开机任务。
+4. 立即触发该任务，以 SYSTEM 身份应用内存补丁。
+5. 回读校验，状态变为「已启用」。
+
+### 5. 双端验证
+
+从另一台电脑或手机用远程桌面连接 `本机IP:端口`，登录**另一个**本地账户。连上后在本机管理员 PowerShell 执行：
 
 ```powershell
-$g = Get-LocalGroup -SID 'S-1-5-32-555'
-Add-LocalGroupMember -Group $g -Member '你的账户名'
+qwinsta
 ```
 
-- 并发要求**不同账户**：同一账户的第二个远程连接仍会顶掉第一个（Windows 会话模型限制）。
-- 可选的自动化：`scripts\prepare-env.ps1` 会一次完成上面第 2、3 步并创建远程桌面账户。账户名交互输入，直接回车使用默认的 `rdp_test`，也可用 `-TestUser 名字` 指定；若输入的是已存在的账户，脚本只把它加入组，清理时不会删除它。`-Remove` 可完整还原（含账户、配置文件、注册表项、防火墙与 RDP 开关）。
+应同时出现 console 与你刚连入的 `rdp-tcp#N`，且均为「运行中」。这代表多账户并发与控制台保留都生效。
 
-## 生命周期脚本一览
+### 6. 清理与卸载
 
-| 阶段 | 命令（管理员 PowerShell） |
-| --- | --- |
-| 准备环境 / 创建远程账户 | `scripts\prepare-env.ps1`（可加 `-TestUser 名字`） |
-| 部署并立即生效 | `scripts\install.ps1 -RunNow` |
-| 查看当前状态 | `rdpmulti check` |
-| 卸载程序与开机任务 | `scripts\install.ps1 -Uninstall` |
-| 清理测试环境 | `scripts\prepare-env.ps1 -Remove` |
-
-所有脚本都会先打印免责声明并要求回车确认；自动化场景可加 `-Yes` 跳过确认。
-
-## 快速开始（三条命令）
-
-在仓库目录或解压后的发布包目录执行。`prepare-env` 与 `install` 需管理员，`resolve` 普通用户即可。
-
-```powershell
-# 1) 准备环境：创建远程账户、开启远程桌面与防火墙（账户名可交互指定）
-powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1
-
-# 2) 生成计划并部署（源码构建时把 $exe 换成 .\target\release\rdpmulti.exe）
-$exe = '.\rdpmulti.exe'
-& $exe resolve --out plan.json
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunNow
-
-# 3) 完成下面的「双端验证」后，清理测试环境
-powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1 -Remove
-```
-
-`resolve` 必须在本机执行：它按本机 `termsrv.dll` 的版本下载对应 PDB、生成 `plan.json`。**同一份 x64 exe 适用于所有受支持的 Windows 11 版本，不需要按系统版本重新编译**；换机器或 Windows 更新后重跑 `resolve` 即可。
-
-`-RunNow` 结束时打印 `check exit=...`：`0` 表示补丁已生效（`4 项已应用`）。若提示二进制已变化或缺少计划，重新执行第 2 步的 `resolve` 再重跑安装。
-
-不想立刻应用、只注册任务时，去掉 `-RunNow`，随后手动执行：
-
-```powershell
-Start-ScheduledTask -TaskName rdpmulti
-& 'C:\Program Files\rdpmulti\rdpmulti.exe' check
-```
-
-接着做**双端验证**（不要用 localhost）：
-
-```powershell
-qwinsta    # 记录当前只有 console 一个「运行中」
-```
-
-从另一台电脑或手机用远程桌面连接 `本机IP:端口`，登录**另一个**本地账户；连上后在本机再执行：
-
-```powershell
-qwinsta    # 应同时出现 console 与你刚连入的 rdp-tcp#N，均为「运行中」
-```
-
-两者同时为「运行中」即代表多账户并发与控制台保留都生效。
+- 测试完成后，点「清理环境」：注销测试账户会话、删除其配置文件与账户、还原 RDP 开关和防火墙规则，并删除状态文件。只删除由本程序创建的账户；既有账户会保留并保留其配置。
+- 不再使用时，点「卸载」：删除 SYSTEM 开机任务和安装目录。如果当前正从安装目录运行，程序会删除其它文件，并把自身登记为下次重启时删除。
+- 审计日志（Windows 安全日志）不会被删除，这是系统行为，程序不会尝试篡改。
 
 ### 关于开机任务
 
 - 任务以 SYSTEM 身份在开机后约 30 秒执行 `apply`，参数显式指定 `C:\Program Files\rdpmulti\plan.json`。
 - TermService 每次启动都会重新加载 `termsrv.dll`，此前的内存补丁随之消失，由该任务补偿。
-- 因此**重启后 30–60 秒内**远程连接可能仍被拒绝，等一下或手动 `Start-ScheduledTask -TaskName rdpmulti`。
-- 任务若失败（例如 Windows 更新后二进制变化），它不会写入任何字节；此时运行 `check` 会显示 `0/4` 或 `二进制已变化`，按「故障排查」处理。
+- 因此**重启后 30–60 秒内**远程连接可能仍被拒绝，等一下即可。
+- 任务若失败（例如 Windows 更新后二进制变化），它不会写入任何字节；状态会显示「待定位」或「0/4」，重新点「一键启用」即可。
 
-## 临时试用（不安装）
+## 命令行（可选）
 
-只想试一次、不注册开机任务时，可用 SYSTEM 方式直接运行：
-
-```powershell
-# 需要 Sysinternals PsExec
-psexec -s -h .\target\release\rdpmulti.exe apply --plan .\plan.json
-```
-
-`apply` 也可以由任一 SYSTEM 上下文（例如你自己创建的计划任务）调用；它不依赖安装目录。注意这种方式在 TermService 下次启动后失效。
-
-## 命令参考
+GUI 已覆盖全部生命周期；命令行仅供高级用户、自动化或故障排查使用。带参数启动时会接回父控制台，也可重定向到文件。
 
 ```text
 用法：
@@ -184,6 +146,7 @@ psexec -s -h .\target\release\rdpmulti.exe apply --plan .\plan.json
 - `resolve` 普通用户即可；默认把 `plan.json` 写到当前目录。
 - `check` / `apply` 默认读取 **exe 同目录**的 `plan.json`，可用 `--plan` 覆盖。
 - `resolve --offline` 强制只走特征扫描；`--sym-dir` / `--pdb` 可指定已有的符号目录或 PDB 文件。
+- `apply` 必须由 SYSTEM 身份执行；GUI 通过已注册的开机任务完成，无需手工使用 PsExec。
 
 `check` 输出示例：
 
@@ -206,48 +169,41 @@ psexec -s -h .\target\release\rdpmulti.exe apply --plan .\plan.json
 - 写入中途失败会逆序恢复已写内容；最坏结果是「未生效」，而不是系统损坏。
 - 不写文件、不改注册表、不装服务、不加驱动、不持久化任何状态。
 - 安装目录 ACL：SYSTEM / Administrators 完全控制，Users 只读，防止普通用户替换 exe 或计划。
+- 账户准备会写账户、配置文件和少量注册表/防火墙状态；「清理环境」按状态文件精确还原。
+- 程序不包含自动更新、遥测或隐藏联网；唯一可能的网络访问是定位阶段从微软符号服务器下载 PDB。
 
 ## 日常运维
 
-- **系统更新后**：先 `check`。若提示二进制变化或 `0/4`，在本机重新 `resolve --out plan.json`，再跑一次 `install.ps1` 覆盖安装（会重注册任务）。
-- **更换二进制版本**：重新构建后重跑 `install.ps1` 即可覆盖并同步计划。
-- **只想看状态**：管理员执行 `check`，退出码可直接用于脚本判断。
+- **系统更新后**：先看状态总览。若「兼容性」显示需重新适配或补丁为 `0/4`，点「一键启用」，程序会自动重新定位并部署。
+- **更换程序版本**：直接运行新 exe 并点「一键启用」，会覆盖安装并同步计划。
+- **只想看状态**：打开窗口即可；「检查」会刷新并给出结论。
 - **临时恢复默认行为**：`Restart-Service TermService`，无需卸载。
 
 ## 故障排查
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| 远程连接报 `0x704` | 连接时策略拒绝；确认 `check` 为「4 项已应用」且服务之后未重启 |
+| 远程连接报 `0x704` | 连接时策略拒绝；确认状态为「已启用」且服务之后未重启 |
 | 提示连接数量已达上限 | 同上；通常是 `def_policy` 未应用 |
-| `主机 ✗ 不支持` | 家庭版、非 x64、TermService 被禁用；Server 与 Windows 10 不在支持范围 |
-| `resolve` 报 `build_not_verified` | Windows 10 的补丁锚点尚未验证，当前只支持 Windows 11；可提供 Windows 10 设备协助扩展 |
-| `模块 ✗ 不匹配` / `二进制已变化` | 系统更新换了 `termsrv.dll`；重新 `resolve` 并 `install` |
-| `check` 提示缺少 plan.json | 默认路径为 exe 同目录；用 `--plan` 指定或重新安装 |
-| `check` 需要管理员 | 用「以管理员身份运行」的 PowerShell |
-| `服务 ✗ TermService 未运行` | `apply` 会自动启动它；也可手动 `Start-Service TermService` |
-| `qwinsta` 无 `rdp-tcp 侦听` | RDP 未开启或服务未重启；见「前置条件 2」 |
-| `resolve` 失败且无网络 | 加 `--offline` 走扫描；或把 PDB 放到 `--sym-dir` / 用 `--pdb` 指定 |
-| `resolve` 无法写符号缓存 | 用 `--sym-dir` 指向可写目录（如 `%LOCALAPPDATA%\rdpmulti\sym`） |
-| `apply` 退出码 2 | 非 SYSTEM 身份；用 `psexec -s -h` 或 `Start-ScheduledTask -TaskName rdpmulti` |
+| 主机 ✗ 不支持 | 家庭版、非 x64、TermService 被禁用；Server 与 Windows 10 不在支持范围 |
+| 定位报 `build_not_verified` | Windows 10 的补丁锚点尚未验证，当前只支持 Windows 11 |
+| 兼容性显示需重新适配 / 二进制已变化 | 系统更新换了 `termsrv.dll`；点「一键启用」重新定位并部署 |
+| 检查提示缺少 plan.json | 默认路径为 exe 同目录；用「一键启用」重新生成或 CLI `--plan` 指定 |
+| 检查需要管理员 | 以管理员身份启动 GUI 或 PowerShell |
+| 服务 ✗ TermService 未运行 | 「准备远程账户」或「一键启用」会自动启动；也可手动 `Start-Service TermService` |
+| `qwinsta` 无 `rdp-tcp 侦听` | RDP 未开启或服务未重启；重新执行「准备远程账户」 |
+| 定位失败且无网络 | CLI 加 `--offline` 走扫描；或把 PDB 放到 `--sym-dir` / 用 `--pdb` 指定 |
+| 无法写符号缓存 | 用 `--sym-dir` 指向可写目录（如 `%LOCALAPPDATA%\rdpmulti\sym`） |
 | 开机后短时间连不上 | 任务延迟 30 秒执行；等 30–60 秒或手动启动任务 |
-| PowerShell 5.1 中文乱码 | 脚本已按 UTF-8 显式解码 exe 输出，不依赖控制台代码页；手工捕获时先执行 `[Console]::OutputEncoding=[Text.Encoding]::UTF8` |
 | 手机端无法调出中文输入法 | RDP 不传输输入法候选窗；在远端启用触摸键盘，或外接物理键盘 |
 
 ## 卸载与恢复
 
-```powershell
-# 1) 移除程序与开机任务
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall
+1. 点「清理环境」（如果创建过测试账户），还原账户、配置文件、RDP 开关与防火墙规则。
+2. 点「卸载」，删除 SYSTEM 开机任务与安装目录。
+3. 如需立即消除内存补丁，执行 `Restart-Service TermService`。
 
-# 2) 消除内存补丁（服务进程重建）
-Restart-Service TermService
-
-# 3) 若曾用准备脚本创建账户：删除账户并还原防火墙与 RDP 开关
-powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1 -Remove
-```
-
-两步脚本都会先打印免责声明并要求回车确认；自动化场景加 `-Yes`。`-Remove` 会按状态文件记录的账户名清理，只删除由脚本创建的账户，既有账户会保留并在输出中说明。
+卸载只删除程序自己创建和记录的内容；你在程序之外做的手工改动不会被覆盖。
 
 `C:\ProgramData\rdpmulti\sym\termsrv.pdb` 是符号缓存（约 1.8 MB），不需要时可手动删除。
 
@@ -256,8 +212,8 @@ powershell -ExecutionPolicy Bypass -File scripts\prepare-env.ps1 -Remove
 需要 Rust 1.80 及以上。也可以直接使用 [Releases](https://github.com/31i45/rdpmulti/releases) 中的预编译包，无需自行构建。
 
 ```powershell
-cargo build --release     # 产物 target\release\rdpmulti.exe，约 410 KB，无运行时依赖
-cargo test                # 34 项单元测试
+cargo build --release     # 产物 target\release\rdpmulti.exe，单文件，无运行时依赖
+cargo test                # 39 项单元测试
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -266,9 +222,10 @@ cargo fmt --check
 
 ```text
 src/                库与主程序（host / pe / plan / resolve / apply / check ...）
+src/gui/            GUI 布局、Direct2D/DirectWrite 渲染与交互
+src/win/            注册表、服务、账户、防火墙、计划任务、安装与环境准备
 src/bin/symprobe.rs 开发工具：枚举 PDB 符号
 src/bin/disas.rs    开发工具：反汇编核对补丁点
-scripts/            prepare-env.ps1（环境准备/清理）、install.ps1（安装/卸载）
 ```
 
 ## 已知限制

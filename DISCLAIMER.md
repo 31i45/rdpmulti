@@ -1,6 +1,6 @@
 # 免责声明
 
-本文件适用于 `rdpmulti` 程序与 `scripts/` 下的全部脚本。使用本项目即表示你已阅读、理解并接受以下内容。
+本文件适用于 `rdpmulti` 程序（图形界面与命令行）。使用本项目即表示你已阅读、理解并接受以下内容。
 
 ## 1. 性质与用途
 
@@ -8,20 +8,26 @@
 
 本项目仅限用于**你本人拥有，或已获得设备所有者明确授权**的设备。禁止将其用于未经授权的设备、绕过许可的多租户商业分发，或任何违反当地法律、Microsoft 软件许可条款及组织安全策略的场景。
 
-## 2. 脚本会修改什么
+## 2. 程序会修改什么
 
-`scripts/prepare-env.ps1`：
+「准备远程账户」：
 
 - 注册表 `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` 下的 `fDenyTSConnections`
 - 防火墙规则 `RemoteDesktop-UserMode-In-TCP` / `RemoteDesktop-UserMode-In-UDP` 的启用状态
 - 创建（或登记）一个本地账户，并将其加入 `Remote Desktop Users` 组
 - 必要时启动或重启 `TermService`
+- 将首次状态写入 `C:\ProgramData\rdpmulti\prepare-state.json`，供「清理环境」还原
 
-`scripts/install.ps1`：
+「一键启用」/「安装」：
 
 - 创建目录 `C:\Program Files\rdpmulti` 并写入程序与计划文件
 - 修改该目录的 ACL
 - 注销/注册名为 `rdpmulti` 的计划任务（SYSTEM 身份，开机延迟 30 秒执行）
+
+「卸载」：
+
+- 删除名为 `rdpmulti` 的计划任务
+- 删除安装目录；若程序正从安装目录运行，则删除其它文件并把自身登记为下次重启时删除
 
 `rdpmulti.exe apply`：
 
@@ -37,8 +43,8 @@
 ## 4. 回退范围与限制
 
 - `Restart-Service TermService` 可立即清除内存补丁。
-- `prepare-env.ps1 -Remove` 只还原**脚本记录过**的项目（见 `C:\ProgramData\rdpmulti\prepare-state.json`），不覆盖你在脚本之外做的手工改动。
-- 只有由脚本创建的账户才会被删除；脚本会依据账户描述与状态记录判断归属，既有账户一律保留。
+- 「清理环境」只还原**程序记录过**的项目（见 `C:\ProgramData\rdpmulti\prepare-state.json`），不覆盖你在程序之外做的手工改动。
+- 只有由程序创建的账户才会被删除；程序会依据状态记录判断归属，既有账户一律保留。
 - Windows 安全事件日志（登录、注销、账户创建/删除审计）不会被清除，也不应被清除。
 - 手机或其它客户端上保存的凭据、连接记录属于客户端资源，需在客户端自行删除。
 

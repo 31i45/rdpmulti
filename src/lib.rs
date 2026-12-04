@@ -8,8 +8,10 @@
 pub mod apply;
 pub mod check;
 pub mod cli;
+pub mod console;
 pub mod disasm;
 pub mod errors;
+pub mod gui;
 pub mod host;
 pub mod mem;
 pub mod pe;
@@ -18,6 +20,7 @@ pub mod proc;
 pub mod report;
 pub mod resolve;
 pub mod sym;
+pub mod win;
 
 use std::process::ExitCode;
 

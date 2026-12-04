@@ -8,12 +8,11 @@
 
 | 交付 | 形态 |
 |---|---|
-| `rdpmulti.exe` | 单二进制，`check` / `resolve` / `apply` 三个子命令 |
+| `rdpmulti.exe` | 单文件；无参数启动 GUI，带子命令进入 `check` / `resolve` / `apply` |
 | `plan.json` | 唯一数据契约，`resolve` 生成、`apply` 消费（`apply` 零网络、零符号） |
-| `scripts/prepare-env.ps1` | S0 环境准备（启用 RDP、防火墙、测试账户），带 `-Remove` |
-| `scripts/install.ps1` | S4 安装与 SYSTEM 开机任务注册，带 `-Uninstall` |
+| GUI | 状态总览、一键启用、检查、详情、远程账户准备/清理、安装/卸载、日志 |
 | `src/bin/symprobe.rs` | 开发期符号探测（不安装、不进安装包） |
-| 源码 | 单 crate，约 1000 行 |
+| 源码 | 单 crate；GUI 使用 `windows` crate + Direct2D/DirectWrite |
 
 三条约束不变：只改运行中内存、不落盘不改注册表；`resolve` 与 `apply` 彻底分离；失败无声且无损。
 
@@ -97,21 +96,20 @@
 
 ### S0 环境准备（需管理员，一次性）
 
-`scripts/prepare-env.ps1`：
+GUI「准备远程账户」执行与下面等价的步骤（内部使用 NetAPI / 注册表 / 防火墙 COM，不调用脚本）：
 
-```powershell
-Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0 -Type DWord
-Enable-NetFirewallRule -Name 'RemoteDesktop-UserMode-In-TCP','RemoteDesktop-UserMode-In-UDP'
-Start-Service TermService
-Get-NetTCPConnection -LocalPort 3389 -State Listen
-$pw = Read-Host -AsSecureString '测试账户密码（不可为空）'
-New-LocalUser -Name rdp_test -Password $pw -PasswordNeverExpires
-Add-LocalGroupMember -Group (Get-LocalGroup -SID 'S-1-5-32-555') -Member rdp_test
+```text
+fDenyTSConnections = 0
+启用 RemoteDesktop-UserMode-In-TCP / -In-UDP
+启动或重启 TermService
+创建本地账户（密码不可为空，不过期）
+加入 Remote Desktop Users（按 SID S-1-5-32-555）
+记录首次开关到 %ProgramData%\rdpmulti\prepare-state.json
 ```
 
-- `-Remove`：删 `rdp_test`、还原防火墙、`Stop-Service TermService`、`fDenyTSConnections=1`。
+- 「清理环境」：注销该账户会话、删除配置文件与账户（仅限程序创建的账户）、还原防火墙与 `fDenyTSConnections`、删除状态文件。
 - 判据：3389 `Listen`；用本机局域网 IP（**不是 localhost**）连一次，记录基线失败形态与 `qwinsta` 输出。
-- 密码必须非空；不进 Administrators；验收后立即 `-Remove`。
+- 密码必须非空；不进 Administrators；验收后立即「清理环境」。
 
 ### S1 定位与可行性
 
@@ -233,14 +231,15 @@ Add-LocalGroupMember -Group (Get-LocalGroup -SID 'S-1-5-32-555') -Member rdp_tes
 
 ### S4 安装与开机任务（需管理员）
 
-`scripts/install.ps1`：
+GUI「一键启用」/「安装」：
 
 1. 建 `C:\Program Files\rdpmulti\`，放入 `rdpmulti.exe` 与 `plan.json`；
 2. ACL：关闭继承；`SYSTEM`/`Administrators` 完全控制；`Users` 只读；
-3. 注册任务：`/RU SYSTEM /RL HIGHEST /SC ONSTART /DELAY 0000:30 /TN rdpmulti`，动作 `rdpmulti.exe apply --plan "C:\Program Files\rdpmulti\plan.json"`；
-4. `-Uninstall`：删任务 + 删目录（单一路径）。
+3. 注册任务：SYSTEM 身份、最高权限、开机延迟 30 秒，动作 `rdpmulti.exe apply --plan "C:\Program Files\rdpmulti\plan.json"`；
+4. 立即触发任务并回读 `check`；
+5. 「卸载」：删任务 + 删目录；若正从安装目录运行，删除其它文件并把自身登记为重启后删除。
 
-判据：重启后 `rdpmulti check` 得 `Applied`；第二账户连入后 `qwinsta` 两个 Active。
+判据：重启后 `check` 得 `Applied`；第二账户连入后 `qwinsta` 两个 Active。
 
 ### S5 验收
 
@@ -331,14 +330,13 @@ d:\VSCode\rdpmulti\
 ├─ Cargo.toml
 ├─ .gitignore
 ├─ plan.json
-├─ scripts\
-│  ├─ prepare-env.ps1
-│  └─ install.ps1
 └─ src\
-   ├─ main.rs  cli.rs  errors.rs  report.rs
+   ├─ main.rs  cli.rs  errors.rs  report.rs  console.rs
    ├─ host.rs  plan.rs  pe.rs  proc.rs  mem.rs
    ├─ apply.rs check.rs
    ├─ resolve.rs sym.rs disasm.rs
+   ├─ gui\  layout / render / theme
+   ├─ win\  sys / task / install / env
    └─ bin\symprobe.rs        # 开发期，不安装
 ```
 
@@ -420,13 +418,13 @@ serde_json = "1"
 | 热修复挂起致磁盘/内存不一致 | `timestamp`/`checksum`/`size` 四重身份校验 |
 | op 站点被重定位覆盖 | resolve 断言 + apply 只比对非重定位字节 |
 | Defender/EDR 拦截对 svchost 写入 | 失败即回滚；不注入线程、不申请可执行内存 |
-| 测试账户遗留 | `prepare-env.ps1 -Remove` |
+| 测试账户遗留 | GUI「清理环境」 |
 
 ---
 
 ## 11. 不做清单
 
-不做服务、不做托盘、不做界面、不做多机分发、不做 x86/ARM64、不做 Extended、不做配置系统、不做日志文件、不做自更新、不写注册表、不碰磁盘上的 DLL、不做同账户多会话、不引入第四个子命令、不复用第三方 wrapper 二进制。
+不做服务、不做托盘、不做多机分发、不做 x86/ARM64、不做 Extended、不做配置系统、不做自更新、不写注册表、不碰磁盘上的 DLL、不做同账户多会话、不引入第四个子命令、不复用第三方 wrapper 二进制。GUI 仅覆盖现有生命周期，不新增系统能力。
 
 ---
 
