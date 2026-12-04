@@ -30,6 +30,12 @@ pub struct PrepareState {
     pub test_user: Option<String>,
     #[serde(default)]
     pub created_user: Option<bool>,
+    /// 账户 SID；账户被外部删除后仍可用于清理 ProfileList。
+    #[serde(default)]
+    pub user_sid: Option<String>,
+    /// prepare 前 TermService 是否在运行；清理时按原值恢复。
+    #[serde(default)]
+    pub service_was_running: Option<bool>,
     /// 本工具是否把既有账户加入了 Remote Desktop Users。
     #[serde(default)]
     pub added_to_group: Option<bool>,
@@ -364,6 +370,10 @@ fn snapshot_state(state: &mut PrepareState) -> bool {
         state.deny_ts = Some(sys::read_deny_ts().unwrap_or(1));
         dirty = true;
     }
+    if state.service_was_running.is_none() {
+        state.service_was_running = Some(sys::service_running("TermService"));
+        dirty = true;
+    }
     dirty
 }
 
@@ -513,9 +523,13 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
     let prev_user = state.as_ref().and_then(|s| s.test_user.clone());
 
     if let Some(old) = prev_user.as_deref() {
-        if old != name && prev_created == Some(true) && sys::user_exists(old) {
+        let has_account_changes = prev_created == Some(true)
+            || state
+                .as_ref()
+                .is_some_and(|s| s.added_to_group == Some(true));
+        if old != name && has_account_changes {
             return Err(format!(
-                "状态文件记录了由本工具创建的账户 {old}。请先点击“清理环境”，再准备新账户，避免账户残留。"
+                "状态文件记录了账户 {old} 的创建/组成员改动。请先点击“清理环境”，再准备新账户，避免账户残留。"
             ));
         }
     }
@@ -550,10 +564,14 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
         progress("创建本地账户");
         sys::create_user(name, password, ACCOUNT_DESC)?;
         st.created_user = Some(true);
+        st.user_sid = sys::account_sid_string(name).ok();
         if let Err(e) = save_state(&st) {
             let _ = sys::delete_user(name);
             return Err(format!("记录账户状态失败，已撤销刚创建的账户：{e}"));
         }
+    } else {
+        st.user_sid = sys::account_sid_string(name).ok();
+        save_state(&st)?;
     }
 
     progress("加入 Remote Desktop Users");
@@ -663,10 +681,14 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         let _ = sys::logoff_user_sessions(&name);
         let _ = sys::wait_until(Duration::from_secs(20), || !sys::user_has_sessions(&name));
 
+        // 账户仍存在时以当前 SID 为准；已被外部删除时用 prepare 记录的 SID。
         let sid = if sys::user_exists(&name) {
             sys::account_sid_string(&name).ok()
         } else {
-            None
+            state
+                .user_sid
+                .clone()
+                .or_else(|| state.added_to_group_sid.clone())
         };
         let mut profile_err = String::new();
         if let Some(sid) = &sid {
@@ -718,7 +740,12 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
                         false
                     }
                 },
-                None => true,
+                None => {
+                    errors.push(format!(
+                        "状态文件缺少账户 {name} 的 SID，无法清理 ProfileList；请确认账户来源后手动删除残留项"
+                    ));
+                    false
+                }
             };
             if profile_list_ok {
                 progress("删除本地账户");
@@ -807,21 +834,41 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         }
     }
 
-    match state.deny_ts {
-        Some(n) if n != 0 && sys::service_running("TermService") => {
+    // 按 prepare 前实际服务状态还原，而不是按 fDenyTSConnections 猜。
+    let running = sys::service_running("TermService");
+    match state.service_was_running {
+        Some(true) if !running => {
+            if let Err(e) = sys::start_service("TermService") {
+                errors.push(format!("启动 TermService 失败：{e}"));
+            }
+        }
+        Some(false) if running => {
             if sys::current_session_is_remote() {
                 progress(
-                    "当前通过远程桌面运行：已还原 RDP 开关，但为避免断开自身会话未停止 TermService",
+                    "当前通过远程桌面运行：已还原 RDP 开关，但为避免断开自身会话未停止 TermService；补丁会在服务重启后消失",
                 );
             } else if let Err(e) = sys::stop_service("TermService") {
                 errors.push(format!("停止 TermService 失败：{e}"));
             }
         }
-        Some(0) if !sys::service_running("TermService") => {
-            if let Err(e) = sys::start_service("TermService") {
-                errors.push(format!("启动 TermService 失败：{e}"));
+        // 旧状态没有记录服务原态，退回按 RDP 开关推断。
+        None => match state.deny_ts {
+            Some(n) if n != 0 && running => {
+                if sys::current_session_is_remote() {
+                    progress(
+                        "当前通过远程桌面运行：已还原 RDP 开关，但为避免断开自身会话未停止 TermService",
+                    );
+                } else if let Err(e) = sys::stop_service("TermService") {
+                    errors.push(format!("停止 TermService 失败：{e}"));
+                }
             }
-        }
+            Some(0) if !running => {
+                if let Err(e) = sys::start_service("TermService") {
+                    errors.push(format!("启动 TermService 失败：{e}"));
+                }
+            }
+            _ => {}
+        },
         _ => {}
     }
 

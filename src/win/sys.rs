@@ -527,11 +527,14 @@ pub fn remove_from_group(group: &str, user: &str) -> Result<(), String> {
             1,
         )
     };
-    // 1377 = 不是组成员（已还原）；1378 = 已是组成员。两者都视为幂等成功。
-    if rc != NERR_Success && rc != 1377 && rc != 1378 {
-        return Err(format!("将 {user} 移出 {group} 失败（NetAPI 错误 {rc}）"));
+    // 1377 = 不是组成员（已还原）。1378 表示成员仍在组内，必须回查，不能假报成功。
+    if rc == NERR_Success || rc == 1377 {
+        return Ok(());
     }
-    Ok(())
+    if rc == 1378 && matches!(is_group_member(group, user), Ok(false)) {
+        return Ok(());
+    }
+    Err(format!("将 {user} 移出 {group} 失败（NetAPI 错误 {rc}）"))
 }
 
 pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
@@ -1224,7 +1227,8 @@ pub fn local_ipv4_addresses() -> Vec<String> {
     if size == 0 {
         return Vec::new();
     }
-    let mut buf = vec![0u8; size as usize];
+    let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
     let rc = unsafe {
         GetAdaptersAddresses(
             AF_INET.0 as u32,

@@ -750,9 +750,21 @@ impl App {
                 SetCapture(self.hwnd);
             }
             self.pressed = hit;
-            if let (Some(Modal::Account { focus, .. }), Some(h)) = (self.modal.as_mut(), hit) {
+            if let (
+                Some(Modal::Account {
+                    focus,
+                    existing,
+                    ours,
+                    ..
+                }),
+                Some(h),
+            ) = (self.modal.as_mut(), hit)
+            {
                 match h {
                     Click::FieldName => *focus = Field::Name,
+                    Click::FieldPassword | Click::FieldConfirm if *existing && !*ours => {
+                        *focus = Field::Name
+                    }
                     Click::FieldPassword => *focus = Field::Password,
                     Click::FieldConfirm => *focus = Field::Confirm,
                     _ => {}
@@ -919,11 +931,16 @@ impl App {
             confirm,
             focus,
             error,
+            existing,
+            ours,
             ..
         }) = self.modal.as_mut()
         else {
             return;
         };
+        if *existing && !*ours && matches!(focus, Field::Password | Field::Confirm) {
+            return;
+        }
         *error = None;
         match focus {
             Field::Name if name.encode_utf16().count() + c.len_utf16() <= 20 => name.push(c),
@@ -941,6 +958,18 @@ impl App {
 
     fn on_key(&mut self, vk: u32) {
         if self.modal.is_none() {
+            // 主界面没有弹窗时也要支持键盘滚动，否则小窗口下键盘用户到不了底部。
+            let page = (self.pixel_h as f32 / self.dpi.max(0.5)) * 0.8;
+            let delta = match VIRTUAL_KEY(vk as u16) {
+                VK_PRIOR => -page,
+                VK_NEXT => page,
+                VK_HOME => -1.0e9,
+                VK_END => 1.0e9,
+                VK_UP => -48.0,
+                VK_DOWN => 48.0,
+                _ => return,
+            };
+            self.scroll_main(delta);
             return;
         }
         if VIRTUAL_KEY(vk as u16) == VK_V
@@ -963,10 +992,15 @@ impl App {
                     confirm,
                     focus,
                     error,
+                    existing,
+                    ours,
                     ..
                 }) = self.modal.as_mut()
                 {
                     *error = None;
+                    if *existing && !*ours && matches!(focus, Field::Password | Field::Confirm) {
+                        return;
+                    }
                     match focus {
                         Field::Name => {
                             name.pop();
@@ -983,16 +1017,34 @@ impl App {
                 self.repaint();
             }
             VK_TAB => {
-                if let Some(Modal::Account { focus, .. }) = self.modal.as_mut() {
-                    *focus = match *focus {
-                        Field::Name => Field::Password,
-                        Field::Password => Field::Confirm,
-                        Field::Confirm => Field::Name,
-                    };
+                if let Some(Modal::Account {
+                    focus,
+                    existing,
+                    ours,
+                    ..
+                }) = self.modal.as_mut()
+                {
+                    if *existing && !*ours {
+                        *focus = Field::Name;
+                    } else {
+                        *focus = match *focus {
+                            Field::Name => Field::Password,
+                            Field::Password => Field::Confirm,
+                            Field::Confirm => Field::Name,
+                        };
+                    }
                 }
                 self.repaint();
             }
-            VK_RETURN => self.activate(Click::ModalPrimary),
+            VK_RETURN => match self.modal {
+                // 危险确认不把回车当“执行”；默认取消，避免连续回车误操作。
+                Some(Modal::Confirm { .. }) | Some(Modal::Consent { .. }) => {
+                    self.modal = None;
+                    self.flush_pending_result();
+                    self.repaint();
+                }
+                _ => self.activate(Click::ModalPrimary),
+            },
             VK_PRIOR | VK_NEXT | VK_HOME | VK_END | VK_UP | VK_DOWN => {
                 let page = (self.pixel_h as f32 / self.dpi.max(0.5)) * 0.8;
                 let delta = match VIRTUAL_KEY(vk as u16) {
@@ -1049,11 +1101,16 @@ impl App {
             confirm,
             focus,
             error,
+            existing,
+            ours,
             ..
         }) = self.modal.as_mut()
         else {
             return;
         };
+        if *existing && !*ours && matches!(focus, Field::Password | Field::Confirm) {
+            return;
+        }
         *error = None;
         match focus {
             Field::Name => append_utf16_limited(name, &text, 20),
@@ -1128,6 +1185,13 @@ impl App {
         let h = self.pixel_h as f32 / self.dpi.max(0.5);
         let mut l = layout::main(w, h);
         l.shift_content(self.main_scroll);
+        // footer 固定在最上层：小窗口内容滚到 footer 下方时，不能误命中被遮住的“卸载”。
+        if y >= l.footer.y {
+            return [(Click::Disclaimer, l.disclaimer), (Click::Log, l.log)]
+                .into_iter()
+                .find(|(_, r)| r.contains(x, y))
+                .map(|(id, _)| id);
+        }
         let items = [
             (Click::Enable, l.enable),
             (Click::Check, l.check),
@@ -1135,8 +1199,6 @@ impl App {
             (Click::Prepare, l.prepare),
             (Click::Cleanup, l.cleanup),
             (Click::Uninstall, l.uninstall),
-            (Click::Disclaimer, l.disclaimer),
-            (Click::Log, l.log),
         ];
         items
             .iter()
@@ -1628,6 +1690,12 @@ fn build_status() -> Status {
                 }
             };
 
+            // 补丁在内存不等于“已启用”：RDP 被外部关闭时不能显示绿色已启用。
+            if s.patch_ok && (host.rdp_deny.unwrap_or(1) != 0 || host.listener_rdp != Some(true)) {
+                s.patch_ok = false;
+                s.patch.push_str("（RDP 未开启）");
+            }
+
             if preview_mode() {
                 s.patch = "预览模式（未读取内存）".into();
             } else if !crate::win::installed_exe().is_file() {
@@ -1696,7 +1764,11 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
         crate::resolve::run_with(&inv, &host).map_err(|e| e.message().to_string())?;
     }
 
-    // 旧脚本先由 prepare-env 开启 RDP 并等 termsrv.dll 加载，再安装并 apply。
+    // 先部署程序与开机任务，再改 RDP/防火墙；否则部署失败会留下“RDP 已开、任务不存在”的半配置。
+    progress("部署程序、权限与开机任务");
+    let dir = install::install(progress)?;
+
+    // 旧脚本先由 prepare-env 开启 RDP 并等 termsrv.dll 加载，再 apply。
     // 这里把同一前置补齐，否则服务即便“运行中”，模块也可能尚未加载。
     progress("检查远程桌面环境");
     let restarted = env::ensure_rdp_ready(&host, progress)?;
@@ -1707,9 +1779,6 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
     if let Verdict::Unsupported(m) = host.verdict() {
         return Err(m);
     }
-
-    progress("部署程序、权限与开机任务");
-    let dir = install::install(progress)?;
 
     progress("以 SYSTEM 身份应用内存补丁");
     env::clear_apply_error();

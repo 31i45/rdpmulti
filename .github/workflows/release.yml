@@ -81,9 +81,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           gh release create $env:TAG `
+            --repo $env:REPO `
             "dist/rdpmulti-$env:TAG-win-x64.zip" `
             dist/SHA256SUMS.txt `
             --title "rdpmulti $env:TAG" `
