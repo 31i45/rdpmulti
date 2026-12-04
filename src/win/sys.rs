@@ -642,6 +642,13 @@ pub fn remove_dir_force(path: &Path, restore_user: Option<&str>) -> Result<(), S
     }
 
     let icacls = system32_path("icacls.exe");
+    // 只接管根目录的所有权，不递归，避免 takeown /r 跟随 junction 改到其它目录。
+    let _ = std::process::Command::new(system32_path("takeown.exe"))
+        .arg("/f")
+        .arg(path)
+        .arg("/a")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
     // /L 只作用于链接本身，避免通过 junction 改到其它目录；/C 允许部分文件失败后继续。
     let _ = std::process::Command::new(&icacls)
         .arg(path)
