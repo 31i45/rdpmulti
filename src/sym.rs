@@ -11,7 +11,9 @@ use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::errors::{AppError, AppResult};
@@ -24,6 +26,7 @@ const SYMBOL_PATH: &str = "/download/symbols";
 struct SymbolInfoW {
     size_of_struct: u32,
     type_index: u32,
+    // SDK 中 Reserved 的类型是 ULONG64[2]，不能用两个 DWORD 代替，否则后续字段全部错位。
     reserved: [u64; 2],
     index: u32,
     size: u32,
@@ -65,11 +68,15 @@ unsafe impl Send for Symbols {}
 
 impl Symbols {
     pub fn rva(&self, name: &str) -> Option<u32> {
-        let mut buf = vec![0u8; 1024];
-        let info = buf.as_mut_ptr() as *mut SymbolInfoW;
+        const MAX_NAME: usize = 2000;
+        let extra = (MAX_NAME - 1) * std::mem::size_of::<u16>();
+        let size = std::mem::size_of::<SymbolInfoW>() + extra;
+        // Vec<u64> 保证按 8 字节对齐；u8 缓冲区在严格平台上可能未对齐。
+        let mut storage = vec![0u64; size.div_ceil(8)];
+        let info = storage.as_mut_ptr() as *mut SymbolInfoW;
         unsafe {
             (*info).size_of_struct = std::mem::size_of::<SymbolInfoW>() as u32;
-            (*info).max_name_len = 512;
+            (*info).max_name_len = MAX_NAME as u32;
             let wname = wide(name);
             if (self.from_name)(self.process, wname.as_ptr(), info) == 0 {
                 return None;
@@ -134,7 +141,11 @@ pub fn ensure_pdb(host: &HostProfile, dir: &Path, offline: bool) -> AppResult<Pa
 /// 用 dbghelp 加载模块符号。搜索目录里必须已有匹配的 PDB。
 pub fn load(host: &HostProfile, dir: &Path) -> AppResult<Symbols> {
     unsafe {
-        let lib = LoadLibraryW(wide("dbghelp.dll").as_ptr());
+        let lib = LoadLibraryExW(
+            wide("dbghelp.dll").as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if lib.is_null() {
             return Err(AppError::Unsupported("加载 dbghelp.dll 失败".into()));
         }
@@ -324,5 +335,18 @@ unsafe fn fetch_to_file(host: &str, path: &str, out: &Path) -> Result<(), String
     match err {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SymbolInfoW;
+
+    #[test]
+    fn imagehlp_symbol_layout_matches_sdk() {
+        assert_eq!(std::mem::size_of::<SymbolInfoW>(), 88);
+        assert_eq!(std::mem::offset_of!(SymbolInfoW, address), 56);
+        assert_eq!(std::mem::offset_of!(SymbolInfoW, max_name_len), 80);
+        assert_eq!(std::mem::offset_of!(SymbolInfoW, name), 84);
     }
 }

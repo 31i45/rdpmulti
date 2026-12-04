@@ -63,6 +63,7 @@ pub fn run(host: &HostProfile, plan: &Plan) -> AppResult<Outcome> {
     }
 
     let mem = ProcMem::open(pid)?;
+    verify_memory_image(&mem, module.base, host)?;
 
     // 第一遍：全部读取并判定，冲突就整次拒绝，一个字节都不写。
     let mut states = Vec::with_capacity(plan.ops.len());
@@ -114,8 +115,27 @@ pub fn run(host: &HostProfile, plan: &Plan) -> AppResult<Outcome> {
             continue;
         }
         let addr = module.base + op.rva() as u64;
-        let original = mem.read(addr, op.byte_len())?;
+        let original = match mem.read(addr, op.byte_len()) {
+            Ok(v) => v,
+            Err(e) => {
+                rollback(&mem, &done);
+                return Err(e);
+            }
+        };
+        // 两遍之间如果内存被热补丁/其他实例改动，拒绝覆盖未知字节。
+        if let Some(exp) = op.expect() {
+            if original != exp {
+                rollback(&mem, &done);
+                return Err(AppError::Verify(format!(
+                    "第 {} 项（RVA 0x{:X}）在写入前发生变化，已回滚",
+                    i + 1,
+                    op.rva()
+                )));
+            }
+        }
         if let Err(e) = mem.write_code(addr, &op.target()) {
+            // WriteProcessMemory 可能部分写入；先尽量恢复原字节，再回滚已完成的项。
+            let _ = mem.write_code(addr, &original);
             rollback(&mem, &done);
             return Err(e);
         }
@@ -149,4 +169,36 @@ fn rollback(mem: &ProcMem, done: &[(u64, Vec<u8>)]) {
     for (addr, bytes) in done.iter().rev() {
         let _ = mem.write_code(*addr, bytes);
     }
+}
+
+/// 磁盘 termsrv.dll 与 TermService 内存里映射的映像必须一致，
+/// 否则热修复/更新后可能会把新 plan 的 RVA 写到旧映像上。
+fn verify_memory_image(mem: &ProcMem, base: u64, host: &HostProfile) -> AppResult<()> {
+    let hdr = mem.read(base, 0x200)?;
+    let e_lfanew = u32::from_le_bytes([hdr[0x3C], hdr[0x3D], hdr[0x3E], hdr[0x3F]]) as usize;
+    let sig = hdr
+        .get(e_lfanew..e_lfanew + 4)
+        .ok_or_else(|| AppError::Verify("内存 PE 头越界".into()))?;
+    if sig != b"PE\0\0" {
+        return Err(AppError::Verify("内存中不是有效的 PE 映像".into()));
+    }
+    let coff = e_lfanew + 4;
+    let opt = coff + 20;
+    if hdr.len() < opt + 68 {
+        return Err(AppError::Verify("内存 PE 可选头不完整".into()));
+    }
+    let timestamp =
+        u32::from_le_bytes([hdr[coff + 8], hdr[coff + 9], hdr[coff + 10], hdr[coff + 11]]);
+    let size_of_image =
+        u32::from_le_bytes([hdr[opt + 56], hdr[opt + 57], hdr[opt + 58], hdr[opt + 59]]);
+    let checksum = u32::from_le_bytes([hdr[opt + 64], hdr[opt + 65], hdr[opt + 66], hdr[opt + 67]]);
+    if timestamp != host.module.pe.timestamp
+        || checksum != host.module.pe.checksum
+        || size_of_image != host.module.pe.size_of_image
+    {
+        return Err(AppError::Verify(
+            "运行中的 termsrv.dll 与磁盘文件不一致（可能刚更新或正在热修复），请重启后重试".into(),
+        ));
+    }
+    Ok(())
 }

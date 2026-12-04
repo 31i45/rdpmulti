@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use super::{install_dir, installed_exe, installed_plan, sys, task, TASK_NAME};
 
 pub fn staging_dir() -> PathBuf {
-    super::program_data().join("staging")
+    super::data_dir().join("staging")
 }
 
 pub fn staging_plan() -> PathBuf {
     staging_dir().join("plan.json")
 }
 
-/// 只收紧 ProgramData\rdpmulti\staging 的 ACL，避免改动 ProgramData 根目录的继承权限。
+/// 只收紧 ProgramData\rdpmulti 与 staging 的 ACL，绝不动 ProgramData 根目录。
 pub fn prepare_staging_dir() -> Result<(), String> {
-    let root = super::program_data();
+    let root = super::data_dir();
     std::fs::create_dir_all(&root).map_err(|e| format!("创建 {} 失败：{e}", root.display()))?;
     sys::acl_restrict(&root)?;
     let dir = staging_dir();
@@ -45,13 +45,13 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
     progress("创建安装目录");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
 
-    let had_task = task::exists();
+    let had_task = task::exists()?;
     let mut copied_exe = false;
     let mut copied_plan = false;
 
     let target_exe = installed_exe();
     let exe_existed = target_exe.is_file();
-    if current != target_exe {
+    if !same_path(&current, &target_exe) {
         progress("复制程序到 Program Files");
         if let Err(e) = std::fs::copy(&current, &target_exe) {
             rollback_install(had_task, copied_exe && !exe_existed, copied_plan);
@@ -62,7 +62,7 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
 
     let target_plan = installed_plan();
     let plan_existed = target_plan.is_file();
-    if source_plan != target_plan {
+    if !same_path(&source_plan, &target_plan) {
         progress("复制补丁计划");
         if let Err(e) = std::fs::copy(&source_plan, &target_plan) {
             rollback_install(
@@ -92,11 +92,11 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<PathBuf, String> {
         return Err(e);
     }
 
-    if !target_exe.is_file() || !target_plan.is_file() || !task::exists() {
+    if !target_exe.is_file() || !target_plan.is_file() || !task::exists()? {
         rollback_install(had_task, remove_exe, remove_plan);
         return Err("安装后校验失败：程序、计划或开机任务缺失".into());
     }
-    if source_plan == staging_plan() && source_plan != target_plan {
+    if same_path(&source_plan, &staging_plan()) && !same_path(&source_plan, &target_plan) {
         let _ = std::fs::remove_file(&source_plan);
         let _ = std::fs::remove_dir(staging_dir());
     }
@@ -117,6 +117,9 @@ fn rollback_install(had_task: bool, copied_exe: bool, copied_plan: bool) {
 }
 
 pub fn uninstall(progress: &dyn Fn(&str)) -> Result<String, String> {
+    if super::env::load_state()?.is_some() {
+        return Err("检测到尚未还原的 RDP/防火墙/账户记录，请先执行「清理环境」再卸载。".into());
+    }
     progress("删除开机任务");
     task::delete()?;
 
@@ -127,27 +130,41 @@ pub fn uninstall(progress: &dyn Fn(&str)) -> Result<String, String> {
 
     progress("删除安装文件");
     let current = std::env::current_exe().unwrap_or_default();
-    let running_inside = current.parent() == Some(dir.as_path());
+    let running_inside = current
+        .parent()
+        .is_some_and(|parent| same_path(parent, &dir));
+    let exe = installed_exe();
+    let plan = installed_plan();
     if running_inside {
-        // 正在运行的程序文件无法删除：先清掉同目录其它文件，再把自身登记为重启后删除。
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path != current {
-                    if path.is_dir() {
-                        let _ = std::fs::remove_dir_all(&path);
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
+        // 正在运行的程序文件无法删除：只清掉本程序自己的计划文件，再把自身登记为重启后删除。
+        if plan.exists() {
+            std::fs::remove_file(&plan)
+                .map_err(|e| format!("删除 {} 失败：{e}", plan.display()))?;
+        }
+        schedule_delete_on_reboot(&current)?;
+        Ok("已删除开机任务与计划；当前正在运行的程序文件将在下次重启时自动删除，目录内其它文件已保留。".into())
+    } else {
+        for path in [&exe, &plan] {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("删除 {} 失败：{e}", path.display()))?;
             }
         }
-        let _ = schedule_delete_on_reboot(&current);
-        Ok("已删除开机任务与其它文件；当前正在运行的程序文件将在下次重启时自动删除。".into())
-    } else {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("删除 {} 失败：{e}", dir.display()))?;
-        Ok("已删除开机任务与安装目录。".into())
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => Ok("已删除开机任务、安装文件与空目录。".into()),
+            Err(e) if e.raw_os_error() == Some(145) => {
+                Ok("已删除开机任务、程序与计划；安装目录内还有其它文件，已保留。".into())
+            }
+            Err(e) => Err(format!("删除 {} 失败：{e}", dir.display())),
+        }
     }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca.to_string_lossy()
+        .eq_ignore_ascii_case(&cb.to_string_lossy())
 }
 
 fn schedule_delete_on_reboot(path: &Path) -> Result<(), String> {
@@ -225,4 +242,12 @@ pub fn details_text() -> String {
         "内存：只修改 TermService 进程中 termsrv.dll 的运行期字节，不修改文件与注册表。\n",
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn staging_stays_below_data_dir() {
+        assert!(super::staging_dir().starts_with(super::super::data_dir()));
+    }
 }

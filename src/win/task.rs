@@ -6,7 +6,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::TaskScheduler::{
     IBootTrigger, IExecAction, IRegisteredTask, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
     TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_SERVICE_ACCOUNT,
-    TASK_RUNLEVEL_HIGHEST, TASK_STATE_RUNNING, TASK_TRIGGER_BOOT,
+    TASK_RUNLEVEL_HIGHEST, TASK_STATE_QUEUED, TASK_STATE_RUNNING, TASK_TRIGGER_BOOT,
 };
 use windows::Win32::System::Variant::VARIANT;
 
@@ -35,14 +35,20 @@ fn root() -> Result<windows::Win32::System::TaskScheduler::ITaskFolder, String> 
     }
 }
 
-pub fn exists() -> bool {
-    root()
-        .and_then(|r| unsafe {
-            r.GetTask(&BSTR::from(TASK_NAME))
-                .map(|_| ())
-                .map_err(|_| "not found".to_string())
-        })
-        .is_ok()
+pub fn exists() -> Result<bool, String> {
+    let root = root()?;
+    match unsafe { root.GetTask(&BSTR::from(TASK_NAME)) } {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let hr = e.code().0 as u32;
+            // 0x80070002 / 0x80070490：任务确实不存在。
+            if hr == 0x8007_0002 || hr == 0x8007_0490 {
+                Ok(false)
+            } else {
+                Err(format!("查询计划任务失败（0x{hr:08X}）"))
+            }
+        }
+    }
 }
 
 pub fn register(exe: &str, plan: &str) -> Result<(), String> {
@@ -161,7 +167,10 @@ pub fn wait_started(before: f64, timeout: std::time::Duration) -> Result<(), Str
                 .map_err(|e| format!("查询计划任务状态失败（0x{:08X}）", e.code().0))?
         };
         let last = unsafe { task.LastRunTime().ok() };
-        if state == TASK_STATE_RUNNING || last.is_some_and(|t| t > before) {
+        if state == TASK_STATE_RUNNING
+            || state == TASK_STATE_QUEUED
+            || last.is_some_and(|t| t > before)
+        {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
@@ -179,7 +188,7 @@ pub fn wait_idle(timeout: std::time::Duration) -> Result<(), String> {
             task.State()
                 .map_err(|e| format!("查询计划任务状态失败（0x{:08X}）", e.code().0))?
         };
-        if state != TASK_STATE_RUNNING {
+        if state != TASK_STATE_RUNNING && state != TASK_STATE_QUEUED {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
@@ -194,12 +203,16 @@ pub fn last_result() -> Option<i32> {
 }
 
 pub fn state_text() -> &'static str {
-    match get() {
-        Ok(task) => match unsafe { task.State() } {
-            Ok(s) if s == TASK_STATE_RUNNING => "运行中",
-            Ok(_) => "已注册",
+    match exists() {
+        Ok(false) => "未注册",
+        Ok(true) => match get() {
+            Ok(task) => match unsafe { task.State() } {
+                Ok(s) if s == TASK_STATE_RUNNING => "运行中",
+                Ok(_) => "已注册",
+                Err(_) => "状态未知",
+            },
             Err(_) => "状态未知",
         },
-        Err(_) => "未注册",
+        Err(_) => "状态未知",
     }
 }

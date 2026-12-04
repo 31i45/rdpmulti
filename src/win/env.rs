@@ -6,31 +6,57 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::host::HostProfile;
+use crate::host::{HostProfile, Verdict};
 
-use super::{program_data, sys};
+use super::{data_dir, sys};
 
 pub const ACCOUNT_DESC: &str = "RDP 多开验证账户";
 pub const DEFAULT_ACCOUNT: &str = "rdp_test";
-const RDP_RULES: [&str; 2] = [
-    "RemoteDesktop-UserMode-In-TCP",
-    "RemoteDesktop-UserMode-In-UDP",
-];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareState {
     #[serde(default)]
     pub deny_ts: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_firewall")]
     pub firewall: BTreeMap<String, Option<bool>>,
-    /// 系统规则缺失时由本工具创建的自定义规则；清理时删除。
+    /// 实际 RDP 端口对应的自建规则；清理时删除。
     #[serde(default)]
     pub created_firewall: Vec<String>,
     #[serde(default)]
     pub test_user: Option<String>,
     #[serde(default)]
     pub created_user: Option<bool>,
+    /// 本工具是否把既有账户加入了 Remote Desktop Users。
+    #[serde(default)]
+    pub added_to_group: Option<bool>,
+    /// 加入组时账户的 SID；清理前比对，避免状态文件被改写后误移除他人组关系。
+    #[serde(default)]
+    pub added_to_group_sid: Option<String>,
+}
+
+/// 兼容 0.1.x 脚本写出的 `"firewall": {"规则": "True"}`，以及新版的 bool/null。
+fn deserialize_firewall<'de, D>(deserializer: D) -> Result<BTreeMap<String, Option<bool>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (key, value) in raw {
+        let enabled = match value {
+            serde_json::Value::Null => None,
+            serde_json::Value::Bool(b) => Some(b),
+            serde_json::Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                "true" | "enabled" | "yes" | "1" => Some(true),
+                "false" | "disabled" | "no" | "0" => Some(false),
+                _ => None,
+            },
+            serde_json::Value::Number(n) => n.as_u64().map(|n| n != 0),
+            _ => None,
+        };
+        out.insert(key, enabled);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +69,7 @@ pub struct PrepReport {
 }
 
 pub fn state_path() -> std::path::PathBuf {
-    program_data().join("rdpmulti").join("prepare-state.json")
+    data_dir().join("prepare-state.json")
 }
 
 pub fn load_state() -> Result<Option<PrepareState>, String> {
@@ -82,8 +108,8 @@ pub fn validate_account_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty() {
         return Err("账户名不能为空");
     }
-    if name.len() > 20 {
-        return Err("账户名最长 20 个字符");
+    if name.encode_utf16().count() > 20 {
+        return Err("账户名最长 20 个字符（Windows 按 UTF-16 单元计算）");
     }
     if name.chars().any(|c| r"\/[]:;|=,+*?<>@".contains(c)) {
         return Err("账户名不能包含 \\ / [ ] : ; | = , + * ? < > @ 等字符");
@@ -118,7 +144,7 @@ pub fn state_summary() -> Option<String> {
 }
 
 fn ensure_data_dir() -> Result<(), String> {
-    let dir = program_data();
+    let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
     sys::acl_restrict(&dir)
 }
@@ -155,14 +181,6 @@ fn snapshot_state(state: &mut PrepareState) -> bool {
         state.deny_ts = Some(sys::read_deny_ts().unwrap_or(1));
         dirty = true;
     }
-    for rule in RDP_RULES {
-        if !state.firewall.contains_key(rule) {
-            state
-                .firewall
-                .insert(rule.to_string(), sys::firewall_rule_enabled(rule));
-            dirty = true;
-        }
-    }
     dirty
 }
 
@@ -170,40 +188,66 @@ fn rdp_paths_ready(port: u16) -> bool {
     sys::is_port_listening(port) && module_loaded()
 }
 
-fn enable_firewall_or_create(
+fn ensure_custom_firewall_rule(
     state: &mut PrepareState,
-    rule: &str,
     port: u16,
     protocol: &str,
     required: bool,
     progress: &dyn Fn(&str),
 ) -> Result<(), String> {
-    match sys::set_firewall_rule(rule, true) {
-        Ok(()) => Ok(()),
-        Err(e) if e.contains("防火墙规则不存在") => {
-            let name = format!("rdpmulti-RDP-{protocol}-{port}");
-            if sys::firewall_rule_enabled(&name).is_some() {
-                return sys::set_firewall_rule(&name, true);
-            }
-            progress(&format!("系统规则缺失，创建 {name}"));
-            sys::create_firewall_rule(&name, port, protocol)?;
-            if !state.created_firewall.iter().any(|r| r == &name) {
-                state.created_firewall.push(name.clone());
-                if let Err(e) = save_state(state) {
-                    let _ = sys::delete_firewall_rule(&name);
-                    return Err(format!("记录防火墙状态失败，已撤销新规则：{e}"));
+    let name = format!("rdpmulti-RDP-{protocol}-{port}");
+    let existing = sys::firewall_rule_enabled(&name);
+    let mut created = false;
+    match existing {
+        Some(true) => {
+            if let Err(e) = sys::set_firewall_rule_profile(&name, "domain,private") {
+                if required {
+                    return Err(e);
                 }
+                progress(&format!("提示：{e}"));
             }
-            Ok(())
         }
-        Err(e) if !required => {
-            progress(&format!("提示：{e}（UDP 规则不影响 TCP 连接）"));
-            Ok(())
+        Some(false) => {
+            if let Err(e) = sys::set_firewall_rule_profile(&name, "domain,private") {
+                if required {
+                    return Err(e);
+                }
+                progress(&format!("提示：{e}"));
+            }
+            if let Err(e) = sys::set_firewall_rule(&name, true) {
+                if required {
+                    return Err(format!("启用防火墙规则 {name} 失败：{e}"));
+                }
+                progress(&format!("提示：{e}（UDP 规则不影响 TCP 连接）"));
+            }
         }
-        Err(e) => Err(format!(
-            "放通 {rule} 失败：{e}\n请检查 Windows 防火墙策略后重试。"
-        )),
+        None => {
+            progress(&format!("创建防火墙规则 {name}"));
+            if let Err(e) = sys::create_firewall_rule(&name, port, protocol) {
+                if required {
+                    return Err(format!(
+                        "创建防火墙规则 {name} 失败：{e}\n请检查 Windows 防火墙策略后重试。"
+                    ));
+                }
+                progress(&format!("提示：{e}（UDP 规则不影响 TCP 连接）"));
+                return Ok(());
+            }
+            created = true;
+        }
     }
+
+    if !state.created_firewall.iter().any(|r| r == &name) {
+        state.created_firewall.push(name.clone());
+        if let Err(e) = save_state(state) {
+            if created {
+                let _ = sys::delete_firewall_rule(&name);
+            } else if existing == Some(false) {
+                let _ = sys::set_firewall_rule(&name, false);
+            }
+            return Err(format!("记录防火墙状态失败，已撤销改动：{e}"));
+        }
+    }
+    Ok(())
 }
 
 /// 开启 RDP 开关、放通防火墙，并确保 TermService 已加载 termsrv.dll。
@@ -213,9 +257,9 @@ fn apply_rdp_state(state: &mut PrepareState, progress: &dyn Fn(&str)) -> Result<
     sys::write_deny_ts(0)?;
 
     let port = sys::read_rdp_port();
-    progress("放通远程桌面防火墙规则");
-    enable_firewall_or_create(state, RDP_RULES[0], port, "TCP", true, progress)?;
-    enable_firewall_or_create(state, RDP_RULES[1], port, "UDP", false, progress)?;
+    progress("按实际端口放通远程桌面防火墙");
+    ensure_custom_firewall_rule(state, port, "TCP", true, progress)?;
+    ensure_custom_firewall_rule(state, port, "UDP", false, progress)?;
 
     if rdp_paths_ready(port) {
         return Ok(false);
@@ -257,15 +301,23 @@ fn apply_rdp_state(state: &mut PrepareState, progress: &dyn Fn(&str)) -> Result<
 /// 一键启用的前置：确保 RDP 开关、防火墙、监听与 termsrv.dll 都已就绪。
 pub fn ensure_rdp_ready(host: &HostProfile, progress: &dyn Fn(&str)) -> Result<bool, String> {
     crate::proc::enable_debug_privilege();
-    if rdp_ready(host) {
-        return Ok(false);
-    }
-
     ensure_data_dir()?;
     let mut state = load_state()?.unwrap_or_default();
     let dirty = snapshot_state(&mut state);
     if dirty || !state_path().exists() {
         save_state(&state)?;
+    }
+
+    // 即使 RDP 已就绪，也要确认实际端口的防火墙规则存在；否则外部客户端仍可能连不上。
+    // 已就绪时规则失败只提示，不把本来可用的 RDP 判成“启用失败”。
+    let ready = rdp_ready(host);
+    let port = sys::read_rdp_port();
+    progress("确认远程桌面防火墙");
+    ensure_custom_firewall_rule(&mut state, port, "TCP", !ready, progress)?;
+    ensure_custom_firewall_rule(&mut state, port, "UDP", false, progress)?;
+
+    if ready {
+        return Ok(false);
     }
     apply_rdp_state(&mut state, progress)
 }
@@ -273,6 +325,10 @@ pub fn ensure_rdp_ready(host: &HostProfile, progress: &dyn Fn(&str)) -> Result<b
 pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<PrepReport, String> {
     crate::proc::enable_debug_privilege();
     validate_account_name(name).map_err(str::to_string)?;
+    let host = HostProfile::detect().map_err(|e| e.message().to_string())?;
+    if let Verdict::Unsupported(m) = host.verdict() {
+        return Err(m);
+    }
     ensure_data_dir()?;
     let state = load_state()?;
     let prev_created = state.as_ref().and_then(|s| s.created_user);
@@ -314,7 +370,19 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
 
     progress("加入 Remote Desktop Users");
     let group = sys::remote_desktop_group()?;
-    sys::add_to_group(&group, name)?;
+    let was_member = sys::is_group_member(&group, name).unwrap_or(false);
+    if !was_member {
+        sys::add_to_group(&group, name)?;
+        st.added_to_group = Some(true);
+        st.added_to_group_sid = sys::account_sid_string(name).ok();
+        if let Err(e) = save_state(&st) {
+            let _ = sys::remove_from_group(&group, name);
+            return Err(format!("记录组成员状态失败，已撤销加入组：{e}"));
+        }
+    } else if st.added_to_group.is_none() {
+        st.added_to_group = Some(false);
+        save_state(&st)?;
+    }
     if !sys::is_group_member(&group, name)? {
         return Err(format!(
             "无法将 {name} 加入 {group}，请检查账户状态或系统策略。"
@@ -341,7 +409,14 @@ pub fn prepare(name: &str, password: &str, progress: &dyn Fn(&str)) -> Result<Pr
     })
 }
 
+/// 账户存在且注释仍是本工具写入的，才认为是本工具创建的。
+pub fn account_is_ours(name: &str) -> bool {
+    sys::user_exists(name) && sys::user_comment(name).as_deref() == Some(ACCOUNT_DESC)
+}
+
 pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
+    // 先收紧数据目录，再读取状态文件，避免普通用户预建目录后写入伪造记录。
+    ensure_data_dir()?;
     let Some(state) = load_state()? else {
         return Err("没有可清理的记录：prepare-state.json 不存在。".into());
     };
@@ -349,8 +424,28 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         .test_user
         .clone()
         .unwrap_or_else(|| DEFAULT_ACCOUNT.to_string());
-    let created = state.created_user.unwrap_or(false)
-        || sys::user_comment(&name).as_deref() == Some(ACCOUNT_DESC);
+    // 状态文件可能被改写；删除配置文件前必须重新校验，避免 .. / 空名把 Users 目录带走。
+    validate_account_name(&name)
+        .map_err(|e| format!("状态文件记录的账户名无效（{name:?}）：{e}"))?;
+    let users_root =
+        std::path::PathBuf::from(std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into()))
+            .join("Users");
+    let profile = sys::profile_dir(&name);
+    if profile.parent() != Some(users_root.as_path()) {
+        return Err(format!(
+            "拒绝删除异常的配置文件路径：{}（应位于 {} 下）",
+            profile.display(),
+            users_root.display()
+        ));
+    }
+    // 只认“账户存在且注释由本工具写入”的账户；不要单独相信状态文件的 createdUser。
+    // 否则能改写状态文件的人可以诱导管理员删除任意本地账户。
+    // 若账户已经不存在，但状态明确记录由本工具创建，则继续清理残留的 Profile/ProfileList。
+    let created = if sys::user_exists(&name) {
+        account_is_ours(&name)
+    } else {
+        state.created_user == Some(true)
+    };
 
     let mut errors = Vec::new();
     let mut leftovers = Vec::new();
@@ -366,9 +461,9 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         };
         if let Some(sid) = &sid {
             progress("删除用户配置文件");
-            if sys::delete_profile(sid, &sys::profile_dir(&name)).is_err() {
+            if sys::delete_profile(sid, &profile).is_err() {
                 std::thread::sleep(Duration::from_secs(2));
-                let _ = sys::delete_profile(sid, &sys::profile_dir(&name));
+                let _ = sys::delete_profile(sid, &profile);
             }
         }
 
@@ -379,7 +474,6 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
             }
         }
 
-        let profile = sys::profile_dir(&name);
         if profile.exists() {
             if let Err(e) = std::fs::remove_dir_all(&profile) {
                 errors.push(format!("删除配置目录 {} 失败：{e}", profile.display()));
@@ -395,18 +489,54 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         progress("该账户不是本工具创建的，保留账户本身");
     }
 
-    // 无论账户删除是否成功，都必须还原开关，避免 RDP 被永久放开。
-    for rule in &state.created_firewall {
-        if sys::firewall_rule_enabled(rule).is_some() {
-            if let Err(e) = sys::delete_firewall_rule(rule) {
-                errors.push(format!("删除自建防火墙规则 {rule} 失败：{e}"));
+    if state.added_to_group == Some(true) && sys::user_exists(&name) {
+        let sid_matches = match &state.added_to_group_sid {
+            Some(sid) => sys::account_sid_string(&name).ok().as_deref() == Some(sid.as_str()),
+            // 旧状态没有 SID；只有确认账户由本工具创建时才敢移除组关系。
+            None => created,
+        };
+        if sid_matches {
+            progress("移除 Remote Desktop Users 组成员关系");
+            if let Ok(group) = sys::remote_desktop_group() {
+                if sys::is_group_member(&group, &name).unwrap_or(false) {
+                    if let Err(e) = sys::remove_from_group(&group, &name) {
+                        errors.push(format!("移除 {name} 的远程桌面组成员关系失败：{e}"));
+                    }
+                }
             }
+        } else {
+            progress("账户 SID 与记录不一致，保留组成员关系");
         }
     }
+
+    // 无论账户删除是否成功，都必须还原开关，避免 RDP 被永久放开。
+    for rule in &state.created_firewall {
+        if !rule.starts_with("rdpmulti-RDP-") {
+            errors.push(format!("状态文件包含异常的防火墙规则名，已忽略：{rule}"));
+            continue;
+        }
+        // 不先探测：COM 不可用时探测会误报“不存在”，从而留下放通规则。
+        if let Err(e) = sys::delete_firewall_rule(rule) {
+            errors.push(format!("删除自建防火墙规则 {rule} 失败：{e}"));
+        }
+    }
+    const SYSTEM_RDP_RULES: &[&str] = &[
+        "RemoteDesktop-UserMode-In-TCP",
+        "RemoteDesktop-UserMode-In-UDP",
+    ];
     for (rule, original) in &state.firewall {
+        if !SYSTEM_RDP_RULES.contains(&rule.as_str()) {
+            errors.push(format!("状态文件包含异常的防火墙规则名，已忽略：{rule}"));
+            continue;
+        }
         if let Some(original) = original {
-            if let Err(e) = sys::set_firewall_rule(rule, *original) {
-                errors.push(format!("还原防火墙 {rule} 失败：{e}"));
+            match sys::set_firewall_rule(rule, *original) {
+                Ok(()) => {}
+                // 组策略/安全软件可能删除了系统规则；它已不存在，无需也无法还原。
+                Err(e) if e.contains("防火墙规则不存在") => {
+                    progress(&format!("系统防火墙规则 {rule} 已不存在，跳过还原"));
+                }
+                Err(e) => errors.push(format!("还原防火墙 {rule} 失败：{e}")),
             }
         }
     }
@@ -420,7 +550,11 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
 
     match state.deny_ts {
         Some(n) if n != 0 && sys::service_running("TermService") => {
-            if let Err(e) = sys::stop_service("TermService") {
+            if sys::current_session_is_remote() {
+                progress(
+                    "当前通过远程桌面运行：已还原 RDP 开关，但为避免断开自身会话未停止 TermService",
+                );
+            } else if let Err(e) = sys::stop_service("TermService") {
                 errors.push(format!("停止 TermService 失败：{e}"));
             }
         }
@@ -436,7 +570,7 @@ pub fn cleanup(progress: &dyn Fn(&str)) -> Result<String, String> {
         if sys::user_exists(&name) {
             leftovers.push("账户仍存在");
         }
-        if sys::profile_dir(&name).exists() {
+        if profile.exists() {
             leftovers.push("配置文件目录仍存在");
         }
         if sys::user_has_sessions(&name) {
@@ -499,6 +633,12 @@ mod tests {
         assert!(validate_account_name("bad@name").is_err());
         assert!(validate_account_name("trail.").is_err());
         assert!(validate_account_name(" space").is_err());
+        assert!(validate_account_name(&"汉".repeat(20)).is_ok());
+        assert!(validate_account_name(&"汉".repeat(21)).is_err());
+        // Windows 按 UTF-16 单元计数：一个 emoji 占 2 个单元。
+        assert!(validate_account_name(&"😀".repeat(10)).is_ok());
+        assert!(validate_account_name(&"😀".repeat(11)).is_err());
+        assert!(validate_account_name("..").is_err());
     }
 
     #[test]
@@ -511,5 +651,21 @@ mod tests {
             s.firewall.get("RemoteDesktop-UserMode-In-TCP"),
             Some(&Some(false))
         );
+    }
+
+    #[test]
+    fn state_reads_legacy_script_format() {
+        let text = r#"{"denyTs":0,"firewall":{"RemoteDesktop-UserMode-In-TCP":"True","RemoteDesktop-UserMode-In-UDP":"False","Other":null},"testUser":"rdp_test","createdUser":false}"#;
+        let s: PrepareState = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            s.firewall.get("RemoteDesktop-UserMode-In-TCP"),
+            Some(&Some(true))
+        );
+        assert_eq!(
+            s.firewall.get("RemoteDesktop-UserMode-In-UDP"),
+            Some(&Some(false))
+        );
+        assert_eq!(s.firewall.get("Other"), Some(&None));
+        assert!(s.created_firewall.is_empty());
     }
 }

@@ -87,13 +87,6 @@ pub fn run_with(inv: &Invocation, host: &HostProfile) -> AppResult<()> {
     if let Verdict::Unsupported(m) = host.verdict() {
         return Err(AppError::Unsupported(m));
     }
-    // Windows 10 的定位锚点尚未实测，宁可拒绝也不猜。
-    if host.build < 22_000 {
-        return Err(AppError::Unsupported(format!(
-            "build {} < 22000 的定位锚点尚未验证（build_not_verified）",
-            host.build
-        )));
-    }
     let pe = &host.module.pe;
     let bytes = &host.module.bytes;
 
@@ -120,6 +113,22 @@ pub fn run_with(inv: &Invocation, host: &HostProfile) -> AppResult<()> {
         }
         None => {
             let sym_dir = inv.sym_dir.clone().unwrap_or_else(default_sym_dir);
+            if inv.sym_dir.is_none() {
+                std::fs::create_dir_all(&sym_dir).map_err(|e| {
+                    AppError::Unsupported(format!(
+                        "创建符号缓存目录 {} 失败：{e}",
+                        sym_dir.display()
+                    ))
+                })?;
+                if let Err(e) = crate::win::sys::acl_restrict(&sym_dir) {
+                    if crate::proc::is_elevated() {
+                        return Err(AppError::Unsupported(e));
+                    }
+                    notes.push(format!(
+                        "符号缓存目录未能收紧 ACL（当前非管理员）：{e}；建议用 --sym-dir 指向个人目录"
+                    ));
+                }
+            }
             match sym::ensure_pdb(host, &sym_dir, inv.offline) {
                 Ok(dir) => match sym::load(host, &dir) {
                     Ok(s) => Some(s),
@@ -176,6 +185,12 @@ pub fn run_with(inv: &Invocation, host: &HostProfile) -> AppResult<()> {
             return Err(AppError::Unsupported(format!(
                 "{}：0x{rva:X} 已是目标字节，疑似已打补丁，拒绝生成 plan",
                 gate.id
+            )));
+        }
+        if gate.id == "def_policy" && !matches!(expect, [0x75]) {
+            return Err(AppError::Unsupported(format!(
+                "def_policy：0x{rva:X} 不是已验证的短条件跳转 JNE（读到 {:02X?}），拒绝生成 plan",
+                expect
             )));
         }
         ops.push(Op::Patch {

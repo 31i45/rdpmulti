@@ -99,10 +99,16 @@ impl HostProfile {
         if self.product_type == ProductType::Server {
             return Verdict::Unsupported("服务器版不在首版范围内".into());
         }
+        if self.build > 0 && self.build < 22_000 {
+            return Verdict::Unsupported(format!(
+                "Windows 10（build {}）不在支持范围，首版只验证 Windows 11",
+                self.build
+            ));
+        }
         let ed = self.edition.to_ascii_lowercase();
         if matches!(
             ed.as_str(),
-            "core" | "coresinglelanguage" | "corecountryspecific" | "home" | "professionaln"
+            "core" | "coren" | "coresinglelanguage" | "corecountryspecific" | "home"
         ) {
             return Verdict::Unsupported("家庭版没有远程桌面主机服务".into());
         }

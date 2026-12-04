@@ -13,23 +13,23 @@
 「准备远程账户」：
 
 - 注册表 `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` 下的 `fDenyTSConnections`
-- 防火墙规则 `RemoteDesktop-UserMode-In-TCP` / `RemoteDesktop-UserMode-In-UDP` 的启用状态
-- 若上述系统规则不存在，会创建以 `rdpmulti-RDP-` 开头的入站放通规则，并在「清理环境」时删除
+- 按实际 RDP 端口创建以 `rdpmulti-RDP-` 开头的 TCP/UDP 入站放通规则（不改系统自带规则），并在「清理环境」时删除
 - 创建（或登记）一个本地账户，并将其加入 `Remote Desktop Users` 组
-- 必要时启动或重启 `TermService`
+- 必要时启动或重启 `TermService`；如果从远程桌面会话中清理，为避免断开当前会话，可能保留 `TermService` 运行
 - 将首次状态写入 `C:\ProgramData\rdpmulti\prepare-state.json`，供「清理环境」还原
 
 「一键启用」/「安装」：
 
-- 若远程桌面未开启，会写入 `fDenyTSConnections=0`、启用 RDP 防火墙规则，并在必要时重启 `TermService`；首次状态会记录到状态文件，供「清理环境」还原
+- 会确保 `fDenyTSConnections=0`，并按实际端口创建/启用 `rdpmulti-RDP-*` 防火墙规则（仅域/专用网络），必要时重启 `TermService`；首次状态会记录到状态文件，供「清理环境」还原
 - 创建目录 `C:\Program Files\rdpmulti` 并写入程序与计划文件
 - 修改该目录的 ACL
 - 注销/注册名为 `rdpmulti` 的计划任务（SYSTEM 身份，开机延迟 30 秒执行）
 
 「卸载」：
 
-- 删除名为 `rdpmulti` 的计划任务
-- 删除安装目录；若程序正从安装目录运行，则删除其它文件并把自身登记为下次重启时删除
+- 删除名为 `rdpmulti` 的计划任务、程序 exe 与 plan；若程序正从安装目录运行，则把自身登记为下次重启时删除
+- 安装目录内的其它文件会保留；目录非空时不会被强制删除
+- 存在未清理的 RDP/防火墙/账户记录时，卸载会被阻止，需先执行「清理环境」
 
 `rdpmulti.exe apply`：
 
@@ -60,3 +60,10 @@
 
 - 在域环境、企业受管设备或云主机上使用前，请确认不违反组织的安全基线与许可协议。
 - 远程桌面会话数量限制是 Windows 客户端版的许可设计之一，请自行评估使用场景的合规性。
+
+## 7. 商标归属
+
+- `Microsoft`、`Windows`、`Windows 11`、`Remote Desktop` 等名称与标识是 Microsoft Corporation 的商标或注册商标。
+- 本项目是独立的开源项目，与 Microsoft Corporation 及其关联公司**没有任何关联**，未获其赞助、授权、认证或认可。
+- 项目名称 `rdpmulti`、图标与界面均为独立设计与创作，不使用 Microsoft 的商标、产品图标或官方视觉标识，也不表示与 Microsoft 存在任何合作或背书关系。
+- 文中提及的 `Remote Desktop Protocol`（`RDP`）、`TermService` 等名称仅用于描述系统功能与兼容范围；其它公司名称、产品名称与标识可能是其各自权利人的商标，此处仅用于指称与说明，不构成任何许可或权利主张。

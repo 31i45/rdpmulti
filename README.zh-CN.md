@@ -49,7 +49,7 @@
 | --- | --- |
 | 系统 | Windows 11 客户端 x64（专业版、企业版、教育版、专业教育版、专业工作站版；家庭版除外） |
 | 实测 | Windows 11 企业版 26300.9974 / `termsrv.dll` 10.0.26100.9949 |
-| 未纳入 | Windows 10（定位时拒绝并提示 `build_not_verified`）、Windows Server、ARM64/x86 |
+| 未纳入 | Windows 10（明确拒绝并提示不在支持范围）、Windows Server、ARM64/x86 |
 | 权限 | GUI 以管理员运行；`apply` 由 SYSTEM 开机任务执行 |
 | 网络 | 仅「一键启用」在需要时访问微软符号服务器；检查与应用零网络 |
 | 版本适配 | 运行时识别本机 build / 架构 / 版本；按本机 PDB 符号定位，无符号时改用特征扫描，两路都无法确认即拒绝 |
@@ -88,8 +88,8 @@
 
 点击「准备远程账户」，输入账户名和密码（默认账户名 `rdp_test`）。确认后程序会：
 
-- 创建本地账户并加入 Remote Desktop Users（按 SID，避免系统语言差异）。
-- 开启远程桌面（`fDenyTSConnections=0`）并放通 RDP 防火墙规则。
+- 创建本地账户并加入 Remote Desktop Users（按 SID，避免系统语言差异）。账户名最多 20 个字符，支持中文。
+- 开启远程桌面（`fDenyTSConnections=0`），并按实际 RDP 端口创建 `rdpmulti-RDP-TCP/UDP-<端口>` 防火墙规则（仅域/专用网络，不在公用网络放通）；不改系统自带规则。
 - 必要时启动或重启 TermService。
 - 记录首次开关状态到 `%ProgramData%\rdpmulti\prepare-state.json`，供清理时精确还原。
 - 显示可连接的 `IP:端口`。请从**另一台设备**连接，不要用 localhost。
@@ -101,7 +101,7 @@
 点击「一键启用」，程序会依次：
 
 1. 识别当前主机，确认系统在支持范围内。
-2. 检查远程桌面环境：若 RDP 未开启、端口未监听或 `termsrv.dll` 尚未加载，会自动开启 RDP、放通防火墙，必要时重启 TermService 并等待模块加载。系统自带 RDP 防火墙规则缺失时，会按实际 RDP 端口创建 `rdpmulti-RDP-*` 规则，清理时删除。首次开关会记录到状态文件，「清理环境」可还原。
+2. 检查远程桌面环境：若 RDP 未开启、端口未监听或 `termsrv.dll` 尚未加载，会自动开启 RDP、按实际端口创建 `rdpmulti-RDP-*` 防火墙规则，必要时重启 TermService 并等待模块加载。首次开关会记录到状态文件，「清理环境」会删除自建规则并还原开关。
 3. 若计划缺失或与当前 `termsrv.dll` 不匹配，自动定位补丁点（必要时访问微软符号服务器）。
 4. 部署到 `C:\Program Files\rdpmulti`，收紧目录 ACL，注册 SYSTEM 开机任务。
 5. 立即触发该任务，以 SYSTEM 身份应用内存补丁。
@@ -121,8 +121,9 @@ qwinsta
 
 ### 6. 清理与卸载
 
-- 测试完成后，点「清理环境」：注销测试账户会话、删除其配置文件与账户、还原 RDP 开关和防火墙规则，并删除状态文件。只删除由本程序创建的账户；既有账户会保留并保留其配置。
-- 不再使用时，点「卸载」：删除 SYSTEM 开机任务和安装目录。如果当前正从安装目录运行，程序会删除其它文件，并把自身登记为下次重启时删除。
+- 测试完成后，点「清理环境」：注销测试账户会话、删除其配置文件与账户、移除本工具加入的 Remote Desktop Users 成员关系、删除自建防火墙规则并还原 RDP 开关，最后删除状态文件。只删除由本程序创建、且账户注释仍属于本工具的账户；既有账户会保留并保留其配置。
+- 如果当前通过远程桌面运行，清理会还原开关但不主动停止 TermService，避免切断你自己的会话。
+- 不再使用时，先「清理环境」再点「卸载」：如果检测到尚未还原的记录，卸载会被阻止并提示先清理。卸载删除 SYSTEM 开机任务、程序与计划文件；安装目录内如还有你放入的其它文件，会保留目录。
 - 审计日志（Windows 安全日志）不会被删除，这是系统行为，程序不会尝试篡改。
 
 ### 关于开机任务
@@ -136,6 +137,8 @@ qwinsta
 
 GUI 已覆盖全部生命周期；命令行仅供高级用户、自动化或故障排查使用。带参数启动时会接回父控制台，也可重定向到文件。
 
+> 单 exe 是 GUI 子系统：在 PowerShell/cmd 里直接执行不会等待进程结束，`$LASTEXITCODE` 可能为空。自动化请用 `Start-Process -Wait -PassThru` 获取退出码，例如：`$p = Start-Process .\rdpmulti.exe -ArgumentList 'check' -Wait -PassThru; $p.ExitCode`。
+
 ```text
 用法：
   rdpmulti check   [--plan <path>]
@@ -146,9 +149,9 @@ GUI 已覆盖全部生命周期；命令行仅供高级用户、自动化或故�
 ```
 
 - `check` 需要管理员：它要打开 SYSTEM 进程读取内存。
-- `resolve` 普通用户即可；默认把 `plan.json` 写到当前目录。
+- `resolve` 默认把 `plan.json` 写到当前目录。默认符号缓存需要管理员权限收紧 ACL；普通用户请用 `--sym-dir` 指向自己的目录。
 - `check` / `apply` 默认读取 **exe 同目录**的 `plan.json`，可用 `--plan` 覆盖。
-- `resolve --offline` 强制只走特征扫描；`--sym-dir` / `--pdb` 可指定已有的符号目录或 PDB 文件。
+- `resolve --offline` 禁止联网下载 PDB；若本地已有匹配的 PDB，仍会使用符号并做双路互检。`--sym-dir` / `--pdb` 可指定已有的符号目录或 PDB 文件。
 - `apply` 必须由 SYSTEM 身份执行；GUI 通过已注册的开机任务完成，无需手工使用 PsExec。
 
 `check` 输出示例：
@@ -189,24 +192,24 @@ GUI 已覆盖全部生命周期；命令行仅供高级用户、自动化或故�
 | 远程连接报 `0x704` | 连接时策略拒绝；确认状态为「已启用」且服务之后未重启 |
 | 提示连接数量已达上限 | 同上；通常是 `def_policy` 未应用 |
 | 主机 ✗ 不支持 | 家庭版、非 x64、TermService 被禁用；Server 与 Windows 10 不在支持范围 |
-| 定位报 `build_not_verified` | Windows 10 的补丁锚点尚未验证，当前只支持 Windows 11 |
+| 定位提示“Windows 10 不在支持范围” | 补丁锚点只在 Windows 11 上验证过，Windows 10 会被明确拒绝 |
 | 兼容性显示需重新适配 / 二进制已变化 | 系统更新换了 `termsrv.dll`；点「一键启用」重新定位并部署 |
 | 检查提示缺少 plan.json | 默认路径为 exe 同目录；用「一键启用」重新生成或 CLI `--plan` 指定 |
 | 检查需要管理员 | 以管理员身份启动 GUI 或 PowerShell |
 | 服务 ✗ TermService 未运行 | 「准备远程账户」或「一键启用」会自动启动；也可手动 `Start-Service TermService` |
 | `qwinsta` 无 `rdp-tcp 侦听` | RDP 未开启或服务未重启；重新执行「准备远程账户」 |
 | 定位失败且无网络 | CLI 加 `--offline` 走扫描；或把 PDB 放到 `--sym-dir` / 用 `--pdb` 指定 |
-| 无法写符号缓存 | 用 `--sym-dir` 指向可写目录（如 `%LOCALAPPDATA%\rdpmulti\sym`） |
+| 无法写符号缓存 | 默认缓存位于 `%ProgramData%\rdpmulti\sym`（仅管理员可写）；自定义 `--sym-dir` 时也要确保普通用户不可写 |
 | 开机后短时间连不上 | 任务延迟 30 秒执行；等 30–60 秒或手动启动任务 |
 | 手机端无法调出中文输入法 | RDP 不传输输入法候选窗；在远端启用触摸键盘，或外接物理键盘 |
 
 ## 卸载与恢复
 
 1. 点「清理环境」（如果创建过测试账户），还原账户、配置文件、RDP 开关与防火墙规则。
-2. 点「卸载」，删除 SYSTEM 开机任务与安装目录。
+2. 点「卸载」，删除 SYSTEM 开机任务、安装目录中的 `rdpmulti.exe` 与 `plan.json`（其它文件保留）。
 3. 如需立即消除内存补丁，执行 `Restart-Service TermService`。
 
-卸载只删除程序自己创建和记录的内容；你在程序之外做的手工改动不会被覆盖。
+卸载只删除本程序的 exe、plan 与开机任务；安装目录内的其它文件会保留，目录非空时不会强制删除。你在程序之外做的手工改动不会被覆盖。
 
 `C:\ProgramData\rdpmulti\sym\termsrv.pdb` 是符号缓存（约 1.8 MB），不需要时可手动删除。
 
@@ -216,7 +219,7 @@ GUI 已覆盖全部生命周期；命令行仅供高级用户、自动化或故�
 
 ```powershell
 cargo build --release     # 产物 target\release\rdpmulti.exe，单文件，无运行时依赖
-cargo test                # 39 项单元测试
+cargo test                # 42 项单元测试
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```

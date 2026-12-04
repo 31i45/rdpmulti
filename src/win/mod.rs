@@ -40,3 +40,8 @@ pub fn program_data() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
+
+/// 本程序独占的数据目录。绝不要把 ProgramData 根目录本身交给 ACL 收紧逻辑。
+pub fn data_dir() -> PathBuf {
+    program_data().join("rdpmulti")
+}

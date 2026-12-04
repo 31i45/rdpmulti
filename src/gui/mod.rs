@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
@@ -20,13 +20,18 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_BACK, VK_ESCAPE, VK_RETURN, VK_TAB,
+    GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_TAB, VK_V,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,8 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK, MSG, SPI_GETWORKAREA, SWP_NOSIZE, SWP_NOZORDER,
     SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::check::{self, CheckState};
@@ -450,6 +455,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return LRESULT(1);
                 }
             }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                app.refresh_theme();
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 if app.busy.is_none() {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -475,6 +484,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 impl App {
+    fn refresh_theme(&mut self) {
+        self.theme = Theme::from_system();
+        let dark: i32 = if self.theme.dark { 1 } else { 0 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const i32 as *const c_void,
+                4,
+            );
+        }
+        self.repaint();
+    }
+
     fn new(hwnd: HWND, preview: bool, theme: Theme) -> Self {
         let (tx, rx) = channel();
         let hand = unsafe { LoadCursorW(None, IDC_HAND).unwrap_or_default() };
@@ -616,6 +639,7 @@ impl App {
         let Some(c) = char::from_u32(ch) else {
             return;
         };
+        let existing = self.modal_account_existing();
         let Some(Modal::Account {
             name,
             password,
@@ -629,9 +653,9 @@ impl App {
         };
         *error = None;
         match focus {
-            Field::Name if name.chars().count() < 20 => name.push(c),
-            Field::Password if password.chars().count() < 128 => password.push(c),
-            Field::Confirm if confirm.chars().count() < 128 => confirm.push(c),
+            Field::Name if name.encode_utf16().count() + c.len_utf16() <= 20 => name.push(c),
+            Field::Password if !existing && password.chars().count() < 128 => password.push(c),
+            Field::Confirm if !existing && confirm.chars().count() < 128 => confirm.push(c),
             _ => {}
         }
         self.update_existing();
@@ -640,6 +664,13 @@ impl App {
 
     fn on_key(&mut self, vk: u32) {
         if self.modal.is_none() {
+            return;
+        }
+        if VIRTUAL_KEY(vk as u16) == VK_V
+            && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
+            && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0
+        {
+            self.paste_clipboard();
             return;
         }
         match VIRTUAL_KEY(vk as u16) {
@@ -692,15 +723,93 @@ impl App {
         }
     }
 
+    fn paste_clipboard(&mut self) {
+        let Some(Modal::Account { .. }) = self.modal.as_ref() else {
+            return;
+        };
+        let text = unsafe {
+            if OpenClipboard(Some(self.hwnd)).is_err() {
+                return;
+            }
+            let mut text = String::new();
+            if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+                if let Ok(handle) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                    let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+                    if !ptr.is_null() {
+                        let cap = GlobalSize(HGLOBAL(handle.0)) / 2;
+                        let mut len = 0usize;
+                        while len < cap && *ptr.add(len) != 0 {
+                            len += 1;
+                        }
+                        text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                        let _ = GlobalUnlock(HGLOBAL(handle.0));
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+            text
+        };
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        let existing = self.modal_account_existing();
+        let Some(Modal::Account {
+            name,
+            password,
+            confirm,
+            focus,
+            error,
+            ..
+        }) = self.modal.as_mut()
+        else {
+            return;
+        };
+        *error = None;
+        match focus {
+            Field::Name => {
+                let mut used = name.encode_utf16().count();
+                for c in text.chars() {
+                    let width = c.len_utf16();
+                    if used + width > 20 {
+                        break;
+                    }
+                    name.push(c);
+                    used += width;
+                }
+            }
+            Field::Password if !existing => {
+                for c in text
+                    .chars()
+                    .take(128usize.saturating_sub(password.chars().count()))
+                {
+                    password.push(c);
+                }
+            }
+            Field::Confirm if !existing => {
+                for c in text
+                    .chars()
+                    .take(128usize.saturating_sub(confirm.chars().count()))
+                {
+                    confirm.push(c);
+                }
+            }
+            _ => {}
+        }
+        self.update_existing();
+        self.repaint();
+    }
+
     fn on_timer(&mut self, id: usize) {
         if id == TIMER_SPIN {
             self.spin = self.spin.wrapping_add(1);
             self.repaint();
         } else if id == TIMER_TOAST {
-            if self
-                .toast
-                .as_ref()
-                .is_some_and(|t| Instant::now() >= t.until)
+            if self.toast.is_none()
+                || self
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| Instant::now() >= t.until)
             {
                 self.toast = None;
                 unsafe {
@@ -776,10 +885,18 @@ impl App {
         if self.busy.is_some()
             && !matches!(
                 click,
-                Click::Details | Click::Log | Click::Disclaimer | Click::ModalSecondary
+                Click::Details
+                    | Click::Log
+                    | Click::Disclaimer
+                    | Click::ModalPrimary
+                    | Click::ModalSecondary
             )
         {
-            self.show_message("操作进行中", "请等待当前操作完成。", false);
+            self.show_message(
+                "操作进行中",
+                "请等待当前操作完成；完成后可关闭窗口。",
+                false,
+            );
             return;
         }
         match click {
@@ -793,6 +910,18 @@ impl App {
                 });
             }
             Click::Prepare => {
+                match HostProfile::detect() {
+                    Ok(host) => {
+                        if let Verdict::Unsupported(m) = host.verdict() {
+                            self.show_message("当前系统不支持", &m, true);
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        self.show_message("无法识别当前系统", e.message(), true);
+                        return;
+                    }
+                }
                 let name = env::recorded_account();
                 let existing = sys::user_exists(&name);
                 self.modal = Some(Modal::Account {
@@ -805,28 +934,78 @@ impl App {
                 });
             }
             Click::Cleanup => {
-                if env::load_state().ok().flatten().is_none() {
-                    self.show_message(
-                        "没有可清理的记录",
-                        "没有找到 prepare-state.json，系统开关无需还原。",
-                        false,
-                    );
-                    return;
-                }
-                let account = env::recorded_account();
+                let state = match env::load_state() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        self.show_message(
+                            "没有可清理的记录",
+                            "没有找到 prepare-state.json，系统开关无需还原。",
+                            false,
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        self.show_message(
+                            "状态文件无法读取",
+                            &format!(
+                                "{e}\n\n请先确认程序以管理员运行、没有其它进程占用该文件；只有确认文件已损坏时，才备份后删除它。"
+                            ),
+                            true,
+                        );
+                        return;
+                    }
+                };
+                let body = if let Some(account) = state.test_user.as_deref() {
+                    let exists = sys::user_exists(account);
+                    let will_delete = if exists {
+                        env::account_is_ours(account)
+                    } else {
+                        state.created_user == Some(true)
+                    };
+                    if will_delete {
+                        format!(
+                            "将注销 {account} 的会话，并删除本工具创建的账户、用户配置文件与组成员关系；\n然后把 RDP 开关和防火墙还原为首次记录的值。\n\n如果当前通过远程桌面运行，为避免断开自身会话，可能保留 TermService 运行。"
+                        )
+                    } else {
+                        format!(
+                            "将注销 {account} 的会话，但保留该账户本身（它不是本工具创建的）；\n只移除本工具加入的 Remote Desktop Users 组成员关系，并还原 RDP 开关与防火墙。\n\n如果当前通过远程桌面运行，为避免断开自身会话，可能保留 TermService 运行。"
+                        )
+                    }
+                } else {
+                    "本次只还原「一键启用」时开启的 RDP 开关与自建防火墙规则；不会删除任何账户。\n\n如果当前通过远程桌面运行，为避免断开自身会话，可能保留 TermService 运行。".to_string()
+                };
                 self.modal = Some(Modal::Confirm {
                     title: "清理远程账户环境".into(),
-                    body: format!(
-                        "将注销 {account} 的会话，并删除本工具创建的账户、用户配置文件与组成员关系；\n然后把 RDP 开关和防火墙还原为首次记录的值。\n\n系统事件日志无法也不应删除。"
-                    ),
+                    body,
                     danger: true,
                     pending: Pending::Cleanup,
                 });
             }
             Click::Uninstall => {
+                match env::load_state() {
+                    Ok(Some(_)) => {
+                        self.show_message(
+                            "请先清理环境",
+                            "检测到尚未还原的 RDP 开关、防火墙或测试账户。\n请先点击「清理环境」，完成后再卸载。",
+                            true,
+                        );
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.show_message(
+                            "状态文件无法读取",
+                            &format!(
+                                "{e}\n\n请先以管理员运行并关闭占用该文件的程序；修复读写权限后重试。"
+                            ),
+                            true,
+                        );
+                        return;
+                    }
+                }
                 self.modal = Some(Modal::Confirm {
                     title: "卸载 rdpmulti".into(),
-                    body: "将删除 SYSTEM 开机任务和安装目录，补丁不再自动应用。\n当前 TermService 中的内存补丁会在服务重启后消失。".into(),
+                    body: "将删除 SYSTEM 开机任务、安装目录中的 rdpmulti.exe 与 plan.json（其它文件保留），补丁不再自动应用。\n当前 TermService 中的内存补丁会在服务重启后消失。".into(),
                     danger: true,
                     pending: Pending::Uninstall,
                 });
@@ -983,8 +1162,10 @@ impl App {
             step: "准备中".into(),
         });
         // 刷新状态不应该清掉刚显示的操作结果提示。
-        if !matches!(&job, Job::Refresh) {
-            self.toast = None;
+        if !matches!(&job, Job::Refresh) && self.toast.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TOAST);
+            }
         }
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_SPIN, 80, None);
@@ -1221,8 +1402,8 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
     progress("以 SYSTEM 身份应用内存补丁");
     let before = task::run_now()?;
     if let Err(e) = task::wait_started(before, Duration::from_secs(10)) {
-        // LastRunTime 只有秒级精度；无法确认启动时继续等待并交给回读结果判定。
-        progress(&format!("{e}，继续等待任务与回读"));
+        // 任务可能已排队或刚结束；以 wait_idle + 回读校验为准，不在这里误报失败。
+        progress(&format!("任务启动较慢：{e}；继续等待任务完成"));
     }
     task::wait_idle(Duration::from_secs(120))?;
     let code = task::last_result().unwrap_or(-1);

@@ -49,7 +49,7 @@ Download `rdpmulti.exe` from [Releases](https://github.com/31i45/rdpmulti/releas
 | --- | --- |
 | OS | Windows 11 client x64 (Pro, Enterprise, Education, Pro Education, Pro for Workstations; Home excluded) |
 | Tested | Windows 11 Enterprise 26300.9974 / `termsrv.dll` 10.0.26100.9949 |
-| Not covered | Windows 10 (refused with `build_not_verified`), Windows Server, ARM64/x86 |
+| Not covered | Windows 10 (explicitly refused as out of support), Windows Server, ARM64/x86 |
 | Privileges | GUI runs as administrator; `apply` runs from the SYSTEM boot task |
 | Network | Only one-click enable may contact the Microsoft symbol server; check/apply use no network |
 | Version handling | Detects the local build, architecture and edition at runtime; locates patch sites via the local PDB, falls back to feature scanning, refuses when neither can confirm |
@@ -88,8 +88,8 @@ Double-click `rdpmulti.exe` and choose "Yes" in the UAC prompt. The window reads
 
 Click "Prepare remote account" and enter an account name and password (default name `rdp_test`). The program will:
 
-- Create a local account and add it to Remote Desktop Users (by SID, so localized group names do not matter).
-- Enable Remote Desktop (`fDenyTSConnections=0`) and the RDP firewall rules.
+- Create a local account (up to 20 characters, Unicode allowed) and add it to Remote Desktop Users (by SID, so localized group names do not matter).
+- Enable Remote Desktop (`fDenyTSConnections=0`) and create `rdpmulti-RDP-TCP/UDP-<port>` firewall rules for the actual RDP port (Domain/Private profiles only, never Public); built-in rules are left untouched.
 - Start or restart TermService if necessary.
 - Record the original switches in `%ProgramData%\rdpmulti\prepare-state.json` so cleanup can restore them precisely.
 - Show the connectable `IP:port`. Connect from **another device**, not from localhost.
@@ -101,7 +101,7 @@ If TermService was restarted, the previous in-memory patch is gone; click "One-c
 Click "One-click enable". The program will:
 
 1. Identify the host and confirm it is supported.
-2. Check the Remote Desktop environment: if RDP is off, the port is not listening, or `termsrv.dll` is not loaded, it enables RDP, opens the firewall rules, restarts TermService if necessary and waits for the module. If the built-in RDP firewall rules are missing, it creates `rdpmulti-RDP-*` rules for the actual RDP port and removes them during cleanup. The original switches are recorded and can be restored with "Clean up environment".
+2. Check the Remote Desktop environment: if RDP is off, the port is not listening, or `termsrv.dll` is not loaded, it enables RDP, creates `rdpmulti-RDP-*` firewall rules for the actual port, restarts TermService if necessary and waits for the module. The original switches are recorded; cleanup removes the self-created rules and restores the switches.
 3. If the plan is missing or does not match the current `termsrv.dll`, locate the patch sites (contacting Microsoft's symbol server if needed).
 4. Deploy to `C:\Program Files\rdpmulti`, tighten the ACL and register the SYSTEM boot task.
 5. Trigger the task immediately to apply the in-memory patch as SYSTEM.
@@ -121,8 +121,9 @@ Both console and the new `rdp-tcp#N` should be "Active". That confirms multi-acc
 
 ### 6. Cleanup and uninstall
 
-- After testing, click "Clean up environment": sign out the test account's sessions, delete its profile and account, restore the RDP switch and firewall rules, and remove the state file. Only accounts created by this program are deleted; pre-existing accounts are preserved.
-- To remove the program, click "Uninstall": it deletes the SYSTEM boot task and the install directory. If it is running from the install directory, it deletes the other files and schedules itself for deletion on the next reboot.
+- After testing, click "Clean up environment": sign out the test account's sessions, delete its profile and account, remove group membership added by this tool, delete the self-created firewall rules, restore the RDP switch, and remove the state file. Only accounts still carrying this tool's comment are deleted; pre-existing accounts are preserved.
+- If the app is running inside an RDP session, cleanup restores the switch but does not stop TermService, so it cannot disconnect you.
+- To remove the program, clean up first, then click "Uninstall". Uninstall is blocked while a state file still records unrestored changes. It removes the SYSTEM boot task, executable and plan; other files you placed in the install directory are kept and a non-empty directory is not force-deleted.
 - Windows security audit logs are not deleted; that is system behavior and the program does not attempt to tamper with it.
 
 ### About the boot task
@@ -136,6 +137,8 @@ Both console and the new `rdp-tcp#N` should be "Active". That confirms multi-acc
 
 The GUI covers the whole lifecycle; the CLI is for advanced users, automation and troubleshooting. When started with arguments it reattaches to the parent console and can also be redirected to a file.
 
+> The single executable uses the GUI subsystem: starting it directly from PowerShell/cmd does not wait, and `$LASTEXITCODE` may be empty. For automation use `Start-Process -Wait -PassThru`, e.g. `$p = Start-Process .\rdpmulti.exe -ArgumentList 'check' -Wait -PassThru; $p.ExitCode`.
+
 ```text
 Usage:
   rdpmulti check   [--plan <path>]
@@ -146,9 +149,9 @@ Exit codes: 0 usable / 1 usage error / 2 unsupported / 3 write failed / 4 verifi
 ```
 
 - `check` requires administrator: it opens the SYSTEM process to read memory.
-- `resolve` works as a normal user; it writes `plan.json` to the current directory by default.
+- `resolve` writes `plan.json` to the current directory by default. The default symbol cache needs administrator rights to tighten its ACL; normal users should pass `--sym-dir` pointing at their own directory.
 - `check` / `apply` read `plan.json` from the **executable's directory** by default; use `--plan` to override.
-- `resolve --offline` forces feature scanning only; `--sym-dir` / `--pdb` point at an existing symbol directory or PDB file.
+- `resolve --offline` disables PDB downloads; a matching local PDB is still used for symbol lookup and cross-checking. `--sym-dir` / `--pdb` point at an existing symbol directory or PDB file.
 - `apply` must run as SYSTEM; the GUI does this through the registered boot task.
 
 Sample `check` output (messages are in Chinese):
@@ -189,24 +192,24 @@ Sample `check` output (messages are in Chinese):
 | Remote connection fails with `0x704` | Policy rejection at connect time; confirm the status is "Enabled" and the service has not restarted since |
 | "Connection limit reached" | Same as above; usually `def_policy` is not applied |
 | Host unsupported | Home edition, non-x64, TermService disabled; Server and Windows 10 are out of scope |
-| `build_not_verified` | Windows 10 anchors are unverified; only Windows 11 is supported today |
+| “Windows 10 is out of support” | Patch anchors were only verified on Windows 11; Windows 10 is refused explicitly |
 | Compatibility says re-adapt / changed binary | A Windows update replaced `termsrv.dll`; click "One-click enable" to re-locate and deploy |
 | Missing plan.json | The default path is next to the executable; use one-click enable or CLI `--plan` |
 | Check requires administrator | Start the GUI or PowerShell elevated |
 | TermService not running | Account preparation or one-click enable starts it; or run `Start-Service TermService` |
 | `qwinsta` shows no rdp-tcp listener | RDP is off or the service was not restarted; run "Prepare remote account" again |
 | Locating fails without network | Use CLI `--offline`, or place the PDB in `--sym-dir` / pass `--pdb` |
-| Cannot write the symbol cache | Point `--sym-dir` at a writable directory (e.g. `%LOCALAPPDATA%\rdpmulti\sym`) |
+| Cannot write the symbol cache | The default is `%ProgramData%\rdpmulti\sym` (administrators only); if you use a custom `--sym-dir`, keep it non-writable for normal users |
 | Cannot connect shortly after boot | The boot task is delayed 30 seconds; wait 30–60 seconds or start it manually |
 | No IME candidate window on a phone | RDP does not forward the input-method popup; enable the touch keyboard on the remote side or use a physical keyboard |
 
 ## Uninstall and restore
 
-1. Click "Clean up environment" (if you created a test account) to restore the account, profile, RDP switch and firewall rules.
-2. Click "Uninstall" to remove the SYSTEM boot task and the install directory.
+1. Click "Clean up environment" (if you created a test account) to restore the account, profile, group membership, RDP switch and firewall rules.
+2. Click "Uninstall" to remove the SYSTEM boot task, executable and plan. A non-empty install directory is kept.
 3. To drop the in-memory patch immediately, run `Restart-Service TermService`.
 
-Uninstall removes only what the program created and recorded; changes you made outside the program are left intact.
+Uninstall removes only this program's executable, plan and boot task; other files are left intact.
 
 `C:\ProgramData\rdpmulti\sym\termsrv.pdb` is the symbol cache (about 1.8 MB); delete it manually if you no longer need it.
 
@@ -216,7 +219,7 @@ Rust 1.80 or newer is required. Prebuilt packages are available on [Releases](ht
 
 ```powershell
 cargo build --release     # target\release\rdpmulti.exe, single file, no runtime dependencies
-cargo test                # 39 unit tests
+cargo test                # 42 unit tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```

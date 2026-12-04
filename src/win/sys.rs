@@ -13,8 +13,9 @@ use windows::core::{BSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, HLOCAL, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::NetworkManagement::NetManagement::{
     NERR_Success, NERR_UserNotFound, NetApiBufferFree, NetLocalGroupAddMembers,
-    NetLocalGroupGetMembers, NetUserAdd, NetUserDel, NetUserGetInfo, LOCALGROUP_MEMBERS_INFO_3,
-    UF_DONT_EXPIRE_PASSWD, UF_SCRIPT, USER_ACCOUNT_FLAGS, USER_INFO_1, USER_PRIV_USER,
+    NetLocalGroupDelMembers, NetLocalGroupGetMembers, NetUserAdd, NetUserDel, NetUserGetInfo,
+    LOCALGROUP_MEMBERS_INFO_3, UF_DONT_EXPIRE_PASSWD, UF_SCRIPT, USER_ACCOUNT_FLAGS, USER_INFO_1,
+    USER_PRIV_USER,
 };
 use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, INetFwRule, NetFwPolicy2};
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
@@ -27,8 +28,9 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_VALUE_TYPE,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTSEnumerateSessionsW, WTSFreeMemory, WTSLogoffSession, WTSQuerySessionInformationW,
-    WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+    WTSClientProtocolType, WTSEnumerateSessionsW, WTSFreeMemory, WTSLogoffSession,
+    WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+    WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
@@ -218,8 +220,9 @@ pub fn start_service(name: &str) -> Result<(), String> {
         let _ = CloseServiceHandle(scm);
         // 1056 = 服务已在运行
         if let Err(e) = rc {
-            if e.code().0 as u32 != 1056 {
-                return Err(format!("启动 {name} 失败（Win32 错误 {}）", e.code().0));
+            let win32 = e.code().0 as u32 & 0xFFFF;
+            if win32 != 1056 {
+                return Err(format!("启动 {name} 失败（Win32 错误 {win32}）"));
             }
         }
         Ok(())
@@ -475,6 +478,28 @@ pub fn add_to_group(group: &str, user: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn remove_from_group(group: &str, user: &str) -> Result<(), String> {
+    let mut group_w = wide(group);
+    let mut user_w = wide(user);
+    let info = LOCALGROUP_MEMBERS_INFO_3 {
+        lgrmi3_domainandname: PWSTR(user_w.as_mut_ptr()),
+    };
+    let rc = unsafe {
+        NetLocalGroupDelMembers(
+            PCWSTR::null(),
+            PCWSTR(group_w.as_mut_ptr()),
+            3,
+            &info as *const _ as *const u8,
+            1,
+        )
+    };
+    // 1378 = 不是组成员；视作已还原。
+    if rc != NERR_Success && rc != 1378 {
+        return Err(format!("将 {user} 移出 {group} 失败（NetAPI 错误 {rc}）"));
+    }
+    Ok(())
+}
+
 pub fn is_group_member(group: &str, user: &str) -> Result<bool, String> {
     let group_w = wide(group);
     let mut buf: *mut u8 = null_mut();
@@ -553,6 +578,13 @@ pub fn account_sid_string(name: &str) -> Result<String, String> {
     }
 }
 
+pub fn system32_path(name: &str) -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|p| p.join("System32").join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
 pub fn profile_dir(name: &str) -> PathBuf {
     let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
     PathBuf::from(drive).join("Users").join(name)
@@ -566,7 +598,8 @@ type FnDeleteProfileW = unsafe extern "system" fn(*const u16, *const u16, *const
 
 pub fn delete_profile(sid: &str, path: &Path) -> Result<(), String> {
     unsafe {
-        let lib = LoadLibraryW(PCWSTR(wide("userenv.dll").as_ptr()))
+        let dll = system32_path("userenv.dll");
+        let lib = LoadLibraryW(PCWSTR(wide(&dll.to_string_lossy()).as_ptr()))
             .map_err(|_| last_error("加载 userenv.dll"))?;
         let proc = GetProcAddress(lib, windows::core::s!("DeleteProfileW"))
             .ok_or_else(|| "userenv.dll 缺少 DeleteProfileW".to_string())?;
@@ -584,6 +617,28 @@ pub fn delete_profile(sid: &str, path: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // 会话
 // ---------------------------------------------------------------------------
+
+/// 当前进程是否运行在 RDP 会话中。清理时若为真，不应停止 TermService，否则会切断自己。
+pub fn current_session_is_remote() -> bool {
+    let mut buf = PWSTR::null();
+    let mut len = 0u32;
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSClientProtocolType,
+            &mut buf,
+            &mut len,
+        )
+    };
+    if ok.is_err() || buf.is_null() || len < 2 {
+        return false;
+    }
+    let protocol = unsafe { *(buf.0 as *const u16) };
+    unsafe { WTSFreeMemory(buf.0 as *mut c_void) };
+    // WTS_PROTOCOL_TYPE_CONSOLE = 0；其余（RDP/ICA）都按远程处理。
+    protocol != 0
+}
 
 pub fn logoff_user_sessions(name: &str) -> Result<usize, String> {
     let mut info: *mut WTS_SESSION_INFOW = null_mut();
@@ -732,16 +787,57 @@ pub fn create_firewall_rule(name: &str, port: u16, protocol: &str) -> Result<(),
         &name_arg,
         "dir=in",
         "action=allow",
+        // 与 Windows 默认 RDP 规则保持一致，不把远程桌面暴露到“公用网络”。
+        "profile=domain,private",
         &proto_arg,
         &port_arg,
     ])
     .map_err(|e| format!("创建防火墙规则 {name} 失败：{e}"))
 }
 
-pub fn delete_firewall_rule(name: &str) -> Result<(), String> {
+pub fn set_firewall_rule_profile(name: &str, profile: &str) -> Result<(), String> {
     let name_arg = format!("name={name}");
-    netsh(&["advfirewall", "firewall", "delete", "rule", &name_arg])
-        .map_err(|e| format!("删除防火墙规则 {name} 失败：{e}"))
+    let profile_arg = format!("profile={profile}");
+    netsh(&[
+        "advfirewall",
+        "firewall",
+        "set",
+        "rule",
+        &name_arg,
+        "new",
+        &profile_arg,
+    ])
+    .map_err(|e| format!("收紧防火墙规则 {name} 的网络配置文件失败：{e}"))
+}
+
+pub fn delete_firewall_rule(name: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("System32").join("netsh.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from("netsh.exe"));
+    let name_arg = format!("name={name}");
+    let out = std::process::Command::new(exe)
+        .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("调用 netsh 失败：{e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if text.is_empty() {
+        text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    }
+    // 删除是幂等操作：规则已经不存在时视为成功。
+    if text.contains("No rules match") || (text.contains("没有") && text.contains("匹配")) {
+        return Ok(());
+    }
+    Err(format!(
+        "删除防火墙规则 {name} 失败（netsh 退出码 {:?}）：{text}",
+        out.status.code()
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -805,16 +901,60 @@ pub fn hostname() -> String {
 }
 
 pub fn acl_restrict(dir: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "拒绝使用重解析点目录作为数据目录：{}",
+                dir.display()
+            ));
+        }
+    }
     let icacls = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
         .map(|p| p.join("System32").join("icacls.exe"))
         .unwrap_or_else(|| std::path::PathBuf::from("icacls.exe"));
+    // 普通用户若能预建该目录，就可能成为所有者并保留 WRITE_DAC；强制改为 Administrators。
+    let set_owner = || {
+        std::process::Command::new(&icacls)
+            .arg(dir)
+            .arg("/setowner")
+            .arg("*S-1-5-32-544")
+            .arg("/T")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+    };
+    let mut owner = set_owner().map_err(|e| format!("调用 icacls 失败：{e}"))?;
+    if !owner.success() {
+        let takeown = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("System32").join("takeown.exe"))
+            .unwrap_or_else(|| std::path::PathBuf::from("takeown.exe"));
+        let _ = std::process::Command::new(takeown)
+            .arg("/f")
+            .arg(dir)
+            .arg("/a")
+            .arg("/d")
+            .arg("y")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        owner = set_owner().map_err(|e| format!("调用 icacls 失败：{e}"))?;
+    }
+    if !owner.success() {
+        return Err(format!(
+            "设置目录所有者失败（icacls 退出码 {:?}）：{}",
+            owner.code(),
+            dir.display()
+        ));
+    }
     let status = std::process::Command::new(icacls)
         .arg(dir)
         .arg("/inheritance:r")
         .arg("/grant:r")
+        .arg("/T")
         .arg("*S-1-5-18:(OI)(CI)F")
         .arg("*S-1-5-32-544:(OI)(CI)F")
         .arg("*S-1-5-32-545:(OI)(CI)RX")

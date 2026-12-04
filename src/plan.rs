@@ -206,6 +206,15 @@ impl Plan {
                     )));
                 }
             }
+            if let Op::Write { size, .. } = op {
+                if *size == 0 || *size > 8 {
+                    return Err(AppError::Verify(format!(
+                        "第 {} 项 write.size={} 超出 1..=8 字节",
+                        i + 1,
+                        size
+                    )));
+                }
+            }
             if let Op::Write {
                 expect: Some(exp),
                 size,
@@ -227,10 +236,21 @@ impl Plan {
             }
         }
 
-        let mut seen = std::collections::HashSet::new();
-        for op in &self.ops {
-            if !seen.insert(op.rva()) {
-                return Err(AppError::Verify(format!("存在重复的 RVA 0x{:X}", op.rva())));
+        let mut ranges: Vec<(u64, u64)> = self
+            .ops
+            .iter()
+            .map(|op| {
+                let start = u64::from(op.rva());
+                (start, start + op.byte_len() as u64)
+            })
+            .collect();
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(AppError::Verify(format!(
+                    "op 区间重叠：0x{:X}..0x{:X} 与 0x{:X}..0x{:X}",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                )));
             }
         }
         Ok(())

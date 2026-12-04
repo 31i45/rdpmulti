@@ -49,7 +49,7 @@ pub fn run(host: &HostProfile, plan: Option<&Plan>, plan_path: &Path) -> AppResu
         return Ok(Check {
             total: 0,
             state: CheckState::Unsupported(format!(
-                "未找到 {}，请先运行 rdpmulti resolve",
+                "未找到计划文件 {}；点击「一键启用」会自动生成",
                 plan_path.display()
             )),
         });
@@ -115,11 +115,16 @@ pub fn run(host: &HostProfile, plan: Option<&Plan>, plan_path: &Path) -> AppResu
 
     let mem = ProcMem::open(pid)?;
     let mut applied = 0usize;
-    for op in &plan.ops {
+    for (i, op) in plan.ops.iter().enumerate() {
         let addr = module.base + op.rva() as u64;
-        let Ok(current) = mem.read(addr, op.byte_len()) else {
-            continue;
-        };
+        let current = mem.read(addr, op.byte_len()).map_err(|e| {
+            AppError::Unsupported(format!(
+                "读取第 {} 项（RVA 0x{:X}）失败：{}",
+                i + 1,
+                op.rva(),
+                e.message()
+            ))
+        })?;
         if current == op.target() {
             applied += 1;
         }
