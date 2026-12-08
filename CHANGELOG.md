@@ -2,6 +2,27 @@
 
 本项目遵循语义化版本。
 
+## 0.3.0 — 2026-12-08
+
+### 定位与兼容性
+
+- 定位链路改为符号优先：RSDS GUID/age 选择精确 PDB，`SymFromNameW` 取函数 RVA，`.pdata` 取函数边界，`.xdata` 取首条 unwind code；不再使用字符串扫描或双路投票。
+- 补齐 PDB 下载后的 `SymGetModuleInfoW64` 验签（`PdbSig70/PdbAge/PdbUnmatched`），下载 URL 只由 RSDS 决定；在线模式刷新缓存，离线模式只读本地 PDB。
+- 支持范围扩展到 Windows 10/11 客户端 x64（build ≥ 10240）；主机检测用 `RtlGetVersion` 的完整 `OSVERSIONINFOEXW` 与注册表 `ProductType` 交叉校验。
+- 某构建 PDB 中不存在的门禁符号按“该版本无此策略”跳过；符号存在但结构无法证明时整次拒绝。仍不支持 Server、Home、ARM64/x86。
+- 函数内补丁由 `GateSpec/Effect` 驱动，经分析、合成与结构验证产生；禁止固定偏移、版本白名单和按 `gate.id` 分支。
+
+### 可靠性
+
+- `apply` 在整批写入期间挂起目标进程全部线程，写完回读并保留逆序回滚。
+- `plan.json` 升级为 schema 2：绑定二进制身份、PDB 身份、每门函数范围/变换/证据哈希；拒绝旧 schema。
+- 新增合成/校验/参考构建测试，覆盖无参考偏移的 `ReturnConst`、`WriteOut`、入口 stub 与拒绝路径。
+
+### 发布
+
+- 发布资产统一为 `rdpmulti-v0.3.0-win-x64.exe`、`rdpmulti-v0.3.0-win-x64.zip` 和 `SHA256SUMS.txt`（exe 与 zip 的 SHA-256）。
+- 发布工作流继续执行 MSRV 1.82 检查、`fmt`、`clippy -D warnings`、`test` 后构建并发布。
+
 ## 0.2.1 — 2026-12-05
 
 ### 文档

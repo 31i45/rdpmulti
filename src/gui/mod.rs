@@ -1730,7 +1730,9 @@ fn build_status() -> Status {
                 None
             };
             s.module = match &plan {
-                Some(p) if p.sha256.eq_ignore_ascii_case(&host.module.sha256) => "✓ 已适配".into(),
+                Some(p) if p.module.sha256.eq_ignore_ascii_case(&host.module.sha256) => {
+                    "✓ 已适配".into()
+                }
                 Some(_) => "✗ 需重新适配".into(),
                 None => {
                     s.module_pending = true;
@@ -1803,7 +1805,7 @@ fn enable_all(progress: &dyn Fn(&str)) -> Result<String, String> {
             .ok()
             .is_some_and(|p| p.validate(&host, &host.module.pe).is_ok());
     if !valid {
-        progress("定位补丁点（必要时访问微软符号服务器）");
+        progress("定位补丁点（按 RSDS 精确匹配 PDB；符号或结构缺失即拒绝）");
         let inv = crate::cli::Invocation {
             command: crate::cli::Command::Resolve,
             plan: plan_path.clone(),

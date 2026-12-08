@@ -289,9 +289,9 @@ pub fn details_text() -> String {
     match crate::plan::Plan::load(&plan_path) {
         Ok(plan) => {
             out.push_str(&format!("计划：{}\n", plan_path.display()));
-            out.push_str(&format!("构建：{} · {}\n", plan.build, plan.arch));
+            out.push_str(&format!("构建：{} · {}\n", plan.build, plan.module.arch));
             out.push_str(&format!("定位：{}\n", plan.locator));
-            out.push_str(&format!("SHA-256：{}\n", plan.sha256));
+            out.push_str(&format!("SHA-256：{}\n", plan.module.sha256));
             out.push_str(&format!("补丁点：{} 项\n", plan.ops.len()));
             for (i, op) in plan.ops.iter().enumerate() {
                 let target = op

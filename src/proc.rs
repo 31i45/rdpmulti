@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr::null;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LUID};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation, TokenUser,
     LUID_AND_ATTRIBUTES, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
@@ -12,14 +12,18 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
-    MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
+    Thread32First, Thread32Next, MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE,
+    TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
     SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
     SERVICE_START, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcessToken, OpenThread, ResumeThread,
+    SuspendThread, THREAD_SUSPEND_RESUME,
+};
 
 use crate::errors::{last_error, AppError, AppResult};
 
@@ -27,6 +31,64 @@ const TH32CS_SNAPMODULE32: u32 = 0x10;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 目标进程全部线程的挂起守卫；Drop 时按相反顺序恢复。
+pub struct SuspendedThreads(Vec<HANDLE>);
+
+impl Drop for SuspendedThreads {
+    fn drop(&mut self) {
+        for &h in self.0.iter().rev() {
+            unsafe {
+                let _ = ResumeThread(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// 一次性挂起目标进程的所有线程（排除调用者自身），用于多 op 的原子写入窗口。
+/// 打不开任意线程就失败，避免“只冻结一部分”造成的半原子状态。
+pub fn suspend_threads(pid: u32) -> AppResult<SuspendedThreads> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(AppError::Unsupported(format!(
+                "无法枚举 PID {pid} 的线程：{}",
+                last_error("CreateToolhelp32Snapshot")
+            )));
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut guard = SuspendedThreads(Vec::new());
+        let mut ok = Thread32First(snap, &mut entry) != 0;
+        while ok {
+            if entry.th32OwnerProcessID == pid && entry.th32ThreadID != GetCurrentThreadId() {
+                let h = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if h.is_null() {
+                    CloseHandle(snap);
+                    return Err(AppError::Unsupported(format!(
+                        "无法打开 PID {pid} 的线程 {}：{}",
+                        entry.th32ThreadID,
+                        last_error("OpenThread")
+                    )));
+                }
+                if SuspendThread(h) == u32::MAX {
+                    CloseHandle(h);
+                    CloseHandle(snap);
+                    return Err(AppError::Unsupported(format!(
+                        "挂起 PID {pid} 的线程 {} 失败：{}",
+                        entry.th32ThreadID,
+                        last_error("SuspendThread")
+                    )));
+                }
+                guard.0.push(h);
+            }
+            ok = Thread32Next(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+        Ok(guard)
+    }
 }
 
 /// 尽力启用 SeDebugPrivilege（管理员读取 SYSTEM 进程内存时通常需要）。失败不报错。

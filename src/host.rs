@@ -95,14 +95,14 @@ impl HostProfile {
             return Verdict::Unsupported("无法确认系统产品类型（ProductType 读取失败）".into());
         }
         if self.product_type == ProductType::Server {
-            return Verdict::Unsupported("服务器版不在首版范围内".into());
+            return Verdict::Unsupported("服务器版本身已支持多会话，无需修改".into());
         }
         if self.build == 0 {
             return Verdict::Unsupported("无法读取 Windows 内部版本号".into());
         }
-        if self.build < 22_000 {
+        if self.build < 10_240 {
             return Verdict::Unsupported(format!(
-                "Windows 10（build {}）不在支持范围，首版只验证 Windows 11",
+                "Windows build {} 低于 Windows 10（10240），不在支持范围",
                 self.build
             ));
         }
@@ -120,20 +120,15 @@ impl HostProfile {
     }
 
     pub fn detect() -> AppResult<Self> {
-        let build = os_build().unwrap_or(0);
+        let (build, nt_product) = os_info().unwrap_or((0, 0));
         let ubr = reg_u32(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "UBR").unwrap_or(0);
         let edition = reg_string(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID")
             .unwrap_or_else(|| "Unknown".into());
-        let product_type = match reg_string(
+        let registry_product = reg_string(
             r"SYSTEM\CurrentControlSet\Control\ProductOptions",
             "ProductType",
-        )
-        .as_deref()
-        {
-            Some("WinNT") => ProductType::Client,
-            Some("ServerNT") | Some("LanmanNT") => ProductType::Server,
-            _ => ProductType::Unknown,
-        };
+        );
+        let product_type = product_type_from(registry_product.as_deref(), nt_product);
         let os_name = if build >= 22000 {
             "Windows 11".to_string()
         } else {
@@ -311,17 +306,43 @@ pub fn sha256_hex(data: &[u8]) -> Option<String> {
     }
 }
 
-fn os_build() -> Option<u32> {
+/// 用 RtlGetVersion 取真实 build 与产品类型（nProductType：1=工作站，2/3=服务器）。
+/// 再与注册表 ProductType 交叉校验；两路冲突时返回 Unknown，让 verdict fail-closed。
+fn product_type_from(registry: Option<&str>, nt_product: u8) -> ProductType {
+    let registry = match registry {
+        Some("WinNT") => Some(ProductType::Client),
+        Some("ServerNT") | Some("LanmanNT") => Some(ProductType::Server),
+        _ => None,
+    };
+    let nt = match nt_product {
+        1 => Some(ProductType::Client),
+        2 | 3 => Some(ProductType::Server),
+        _ => None,
+    };
+    match (registry, nt) {
+        (Some(a), Some(b)) if a != b => ProductType::Unknown,
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => ProductType::Unknown,
+    }
+}
+
+fn os_info() -> Option<(u32, u8)> {
     #[repr(C)]
-    struct OsVersionInfoW {
+    struct OsVersionInfoExW {
         size: u32,
         major: u32,
         minor: u32,
         build: u32,
         platform: u32,
         csd: [u16; 128],
+        service_pack_major: u16,
+        service_pack_minor: u16,
+        suite_mask: u16,
+        product_type: u8,
+        reserved: u8,
     }
-    type FnRtlGetVersion = unsafe extern "system" fn(*mut OsVersionInfoW) -> i32;
+    type FnRtlGetVersion = unsafe extern "system" fn(*mut OsVersionInfoExW) -> i32;
     unsafe {
         let ntdll = LoadLibraryW(wide("ntdll.dll").as_ptr());
         if ntdll.is_null() {
@@ -333,14 +354,14 @@ fn os_build() -> Option<u32> {
             return None;
         };
         let f: FnRtlGetVersion = std::mem::transmute(proc);
-        let mut vi: OsVersionInfoW = std::mem::zeroed();
-        vi.size = std::mem::size_of::<OsVersionInfoW>() as u32;
+        let mut vi: OsVersionInfoExW = std::mem::zeroed();
+        vi.size = std::mem::size_of::<OsVersionInfoExW>() as u32;
         let rc = f(&mut vi);
         FreeLibrary(ntdll);
         if rc != 0 {
             return None;
         }
-        Some(vi.build)
+        Some((vi.build, vi.product_type))
     }
 }
 
@@ -500,6 +521,17 @@ mod tests {
         assert_eq!(edition_display("Core"), "家庭版");
         assert_eq!(edition_display(""), "未知版本");
         assert_eq!(edition_display("WeirdEdition"), "WeirdEdition");
+    }
+
+    #[test]
+    fn product_type_cross_check() {
+        assert_eq!(product_type_from(Some("WinNT"), 1), ProductType::Client);
+        assert_eq!(product_type_from(Some("ServerNT"), 3), ProductType::Server);
+        assert_eq!(product_type_from(Some("WinNT"), 0), ProductType::Client);
+        assert_eq!(product_type_from(None, 2), ProductType::Server);
+        assert_eq!(product_type_from(Some("WinNT"), 3), ProductType::Unknown);
+        assert_eq!(product_type_from(Some("ServerNT"), 1), ProductType::Unknown);
+        assert_eq!(product_type_from(None, 0), ProductType::Unknown);
     }
 
     #[test]

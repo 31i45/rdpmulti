@@ -1,13 +1,13 @@
 # rdpmulti 设计与实现
 
-本文描述当前版本（0.2.x）的实际实现。0.2.0 起 GUI 已完全取代早期的 PowerShell 脚本，历史版本中基于 PsExec / 临时脚本的试写流程已移除，不再适用。
+本文描述当前版本（0.3.x）的实际实现。0.2.0 起 GUI 已完全取代早期的 PowerShell 脚本，0.3.0 起定位链路改为精确 PDB + 函数内结构合成，历史版本中基于 PsExec / 临时脚本 / 字符串扫描的流程已移除，不再适用。
 
 ## 1. 目标与边界
 
-- 单台 Windows 11 客户端 x64 上，多个本地账户可以同时建立远程桌面会话。
+- 单台 Windows 10/11 客户端 x64（build ≥ 10240）上，多个本地账户可以同时建立远程桌面会话。
 - 本机控制台会话保持不变，不被远程连接顶掉。
 - 补丁只写入运行中的 `termsrv.dll` 内存：不修改磁盘文件、不修改注册表、不安装服务或驱动。
-- 不支持同一账户多会话、家庭版、Windows 10、Windows Server、ARM64/x86。
+- 不支持同一账户多会话、家庭版、Windows Server、ARM64/x86。
 
 ## 2. 组成
 
@@ -16,7 +16,7 @@
 | GUI | 状态总览、一键启用、检查、详情、远程账户准备/清理、安装/卸载、操作日志 |
 | CLI | `check` / `resolve` / `apply`，用于自动化与故障排查；无参数启动仍是 GUI |
 | `plan.json` | 唯一定位契约：二进制指纹、PDB 身份、补丁点 RVA 与期望字节 |
-| `resolve` | 按 PDB 符号定位，符号不可用时改用特征扫描；两路结果不一致即拒绝 |
+| `resolve` | 按 RSDS 选择精确 PDB，符号给出函数 RVA；无 PDB 或结构无法证明即拒绝，不做扫描兜底 |
 | `apply` | 以 SYSTEM 身份校验计划并把补丁写入内存，失败逆序回滚 |
 | `check` | 只读体检：主机、模块、服务、补丁与结论 |
 
@@ -24,7 +24,7 @@ GUI 与 CLI 共用同一套 `host` / `plan` / `resolve` / `apply` / `check` 代�
 
 ## 3. 补丁门
 
-定位阶段在 `termsrv.dll` 的 `.text` 中确定四个策略点：
+定位阶段在 `termsrv.dll` 的 `.text` 中确定当前构建实际存在的策略点（某构建 PDB 中没有该符号时视为该版本无此策略）：
 
 | 门 | 符号 | 作用 |
 | --- | --- | --- |
@@ -38,10 +38,10 @@ GUI 与 CLI 共用同一套 `host` / `plan` / `resolve` / `apply` / `check` 代�
 ## 4. 定位与计划
 
 1. 读取磁盘上的 `termsrv.dll`：PE 头、节表、重定位、调试目录、版本资源。
-2. 优先使用与当前 PDB 匹配的符号定位函数，再在函数内用 `iced-x86` 确认指令形状。
-3. 没有可用 PDB 时，按特征字符串与指令形状扫描；扫描是独立成立的一等路径，不是异常降级。
-4. 两路都产出结果且 RVA 不一致时拒绝；任一补丁点落在重定位覆盖范围内也拒绝。
-5. 结果写入 `plan.json`：SHA-256、映像大小、时间戳、校验和、PDB 身份、每个补丁点的 `rva` / `expect` / `bytes`。
+2. 用 RSDS 的 GUID/age 精确选择 PDB；`SymFromNameW` 给出函数 RVA，`.pdata` 给出函数边界，`.xdata` 给出首条 unwind code。
+3. 用 `iced-x86` 在精确函数范围内做 CFG/数据流/常量分析，按 `GateSpec` 的 Effect 合成补丁，再由结构验证确认范围、重定位、分支与入口 stub 安全。
+4. 没有匹配 PDB、符号存在但结构无法证明、或补丁点落在重定位覆盖范围内时拒绝；没有字符串扫描兜底。
+5. 结果写入 schema 2 `plan.json`：二进制身份、PDB 身份、每门函数范围/变换/证据哈希，以及每个补丁点的 `rva` / `expect` / `bytes`。
 
 网络只在缺少有效计划时使用：管理员模式下从微软符号服务器下载匹配的 PDB，缓存到 `%ProgramData%\rdpmulti\sym`；`check` 与 `apply` 全程零网络。
 
@@ -49,7 +49,7 @@ GUI 与 CLI 共用同一套 `host` / `plan` / `resolve` / `apply` / `check` 代�
 
 `apply` 必须由 SYSTEM 执行（GUI 通过已注册的开机任务完成）：
 
-1. 校验 `plan.json` 的 schema、架构、SHA-256、映像大小、时间戳与校验和。
+1. 校验 schema 2 `plan.json`：架构、SHA-256、映像大小、时间戳、校验和、PDB 身份与每门证据哈希。
 2. 确认目标进程是承载 `TermService` 的 svchost，模块路径为 `C:\Windows\System32\termsrv.dll`。
 3. 逐个核对当前内存字节：等于 `expect` 或已经是 `bytes`（幂等）。
 4. 挂起目标进程全部线程，用 `VirtualProtectEx` 临时放开写权限，写入后 `FlushInstructionCache` 并逐项回读。
@@ -82,7 +82,7 @@ GUI 使用命名互斥体保证单实例；`apply` 也有独立互斥体，避�
 - 回滚：`Restart-Service TermService` 后 `check` 为 `0/4`，再次 `apply` 恢复 `4/4`。
 - 版本错配：篡改计划 SHA-256 后 `check` 退出码 4。
 - 身份拒绝：普通用户 `check`、非 SYSTEM `apply` 退出码 2。
-- 离线扫描：清空缓存后 `resolve --offline` 与联网符号结果逐项一致。
+- 离线符号：缓存中的匹配 PDB 可让 `resolve --offline` 成功；缓存为空时明确失败。
 - GUI：Windows 11 企业版 26300.9974 上六项状态全部正常，显示「已启用」。
 
 **双账户并发验收（2026-12-05）**
@@ -108,9 +108,20 @@ assets/             应用图标与资源脚本
 docs/               设计与验证文档、截图
 ```
 
-## 10. 待办与路线图
+## 10. 进展与待办
 
-- **代码签名**：申请 OV/EV Authenticode 证书，在发布工作流中签名并加时间戳，消除 SmartScreen「未知发布者」提示。证书需要身份核验与持续费用，是当前最优先的发布体验改进。
+### 当前进展（0.3.0）
+
+- 符号优先定位已完成：RSDS → 精确 PDB → 函数 RVA → `.pdata` 范围 → 函数内分析/合成/验证。
+- 扫描已退出生产路径；无 PDB 或结构无法证明时 fail-closed。
+- Windows 10/11 客户端 x64 共用同一套定位与补丁算法；Windows 10 尚未在真实设备上跑完端到端验收。
+- `apply` 已按整批挂起线程、回读与逆序回滚；`plan.json` 为 schema 2。
+- 本机 Windows 11 企业版 26300.9974 已完成 `resolve/check/apply/GUI` 验收。
+
+### 待办
+
+- **代码签名（最优先）**：申请 OV/EV Authenticode 证书，在发布工作流中签名并加时间戳，消除 SmartScreen「未知发布者」提示。证书需要身份核验与持续费用。
+- **Windows 10 实机验收**：在 Windows 10 22H2 x64 上用匹配 PDB 跑 `resolve/check/apply`，确认实际门禁集合与双会话行为。
+- **自动化端到端验证**：在 Windows 10/11 虚拟机中重启、连接第二账户并用 `qwinsta` 断言两个 Active 会话。
 - **英文界面**：GUI 与 CLI 文案目前为中文，后续作为独立改动提供英文翻译。
-- **自动化端到端验证**：在 Windows 11 虚拟机中重启、连接第二账户并用 `qwinsta` 断言两个 Active 会话。
-- **持续跟进 Windows 更新**：每次系统更新后 `termsrv.dll` 可能变化；定位按本机二进制动态完成，无法确认的版本会安全拒绝。欢迎反馈具体的 `termsrv.dll` 版本。
+- **持续跟进 Windows 更新**：每次系统更新后 `termsrv.dll` 可能变化；定位按本机精确 PDB 动态完成，无法确认的版本会安全拒绝。

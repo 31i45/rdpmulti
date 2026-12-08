@@ -1,10 +1,11 @@
-//! rdpmulti：在单台 Windows 11 上启用多账户并发 RDP，并保留控制台会话。
+//! rdpmulti：在单台 Windows 10/11 客户端上启用多账户并发 RDP，并保留控制台会话。
 //!
 //! 一个只认字节和地址的执行器（[`apply`]），加一个可替换的定位器（[`resolve`]），
 //! 中间只隔着一份 JSON（[`plan`]）。体检（[`check`]）与执行共享同一套计划校验。
 //!
 //! 安全契约：只写运行中 `termsrv.dll` 的内存，不落盘、不改注册表；任何校验不通过即整次拒绝。
 
+pub mod analyze;
 pub mod apply;
 pub(crate) mod atomic;
 pub mod check;
@@ -12,6 +13,7 @@ pub mod cli;
 pub mod console;
 pub mod disasm;
 pub mod errors;
+pub mod gates;
 pub mod gui;
 pub mod host;
 pub mod mem;
@@ -21,6 +23,8 @@ pub mod proc;
 pub mod report;
 pub mod resolve;
 pub mod sym;
+pub mod synth;
+pub mod verify;
 pub mod win;
 
 use std::process::ExitCode;
@@ -105,7 +109,9 @@ fn run_check(inv: &Invocation, host: &HostProfile) -> AppResult<bool> {
 
     let host_row = host_row(host);
     let module_row = match &plan {
-        Some(p) if p.sha256.eq_ignore_ascii_case(&host.module.sha256) => "✓ 匹配".to_string(),
+        Some(p) if p.module.sha256.eq_ignore_ascii_case(&host.module.sha256) => {
+            "✓ 匹配".to_string()
+        }
         Some(_) => "✗ 与当前二进制不符".to_string(),
         None => "✗ 缺少 plan.json".to_string(),
     };

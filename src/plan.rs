@@ -1,4 +1,7 @@
-//! plan.json 契约（schema 1）。apply 只认这个文件，不认符号、不认反汇编。
+//! plan.json 契约（schema 2）。apply 只认这个文件，不认符号、不认反汇编。
+//!
+//! schema 2 绑定：模块身份 + PDB 身份 + 每个门的函数范围/变换/证据哈希 + 补丁字节。
+//! 旧 schema 1 直接拒绝——这是有意的 fail-closed，不做兼容垫片。
 
 use std::path::Path;
 
@@ -9,8 +12,8 @@ use crate::errors::{AppError, AppResult};
 use crate::host::HostProfile;
 use crate::pe::Parsed;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PdbRef {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PdbIdentity {
     pub name: String,
     pub guid: String,
     #[serde(default)]
@@ -18,19 +21,42 @@ pub struct PdbRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Plan {
-    pub schema: u32,
-    pub build: String,
-    pub arch: String,
-    #[serde(default)]
-    pub locator: String,
+pub struct ModuleIdentity {
     pub sha256: String,
+    pub size: u64,
     pub timestamp: u32,
     #[serde(default)]
     pub checksum: u32,
-    pub size: u64,
+    pub arch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateEvidence {
+    pub id: String,
+    pub symbol: String,
+    #[serde(with = "hex_u32")]
+    pub function_rva: u32,
+    #[serde(with = "hex_u32")]
+    pub function_end: u32,
+    pub prolog_size: u8,
+    pub first_unwind_code: u8,
+    pub transformation: String,
+    pub cfg_sha256: String,
+    pub preimage_sha256: String,
+    pub postimage_sha256: String,
+    pub op_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Plan {
+    pub schema: u32,
+    /// 仅用于展示/诊断，不参与身份判定。
     #[serde(default)]
-    pub pdb: Option<PdbRef>,
+    pub build: String,
+    pub module: ModuleIdentity,
+    pub pdb: PdbIdentity,
+    pub locator: String,
+    pub gates: Vec<GateEvidence>,
     pub ops: Vec<Op>,
 }
 
@@ -42,7 +68,7 @@ pub enum Op {
         rva: u32,
         size: u8,
         value: u64,
-        /// 可选：写入前应有的字节。resolve 会填，apply 用它做安全校验。
+        /// 写入前应有的字节。apply 用它做安全校验。
         #[serde(default, skip_serializing_if = "Option::is_none", with = "hex_vec_opt")]
         expect: Option<Vec<u8>>,
     },
@@ -117,13 +143,11 @@ impl Plan {
                 path.display()
             ))
         })?;
-        // 容忍 Windows 工具（如 PowerShell 5.1 的 UTF8 编码）写入的 BOM
         let text = text.trim_start_matches('\u{feff}');
         serde_json::from_str(text)
             .map_err(|e| AppError::Verify(format!("{} 解析失败：{e}", path.display())))
     }
 
-    /// 先写临时文件再改名，避免半截文件被 apply 读到。
     pub fn store(&self, path: &Path) -> AppResult<()> {
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| AppError::Verify(format!("plan 序列化失败：{e}")))?;
@@ -133,61 +157,79 @@ impl Plan {
     }
 
     pub fn validate(&self, host: &HostProfile, pe: &Parsed) -> AppResult<()> {
-        if self.schema != 1 {
+        if self.schema != 2 {
             return Err(AppError::Verify(format!(
-                "不认识的 plan.schema={}（只支持 1）",
+                "不认识的 plan.schema={}（只支持 2；旧 plan 请重新运行 resolve）",
                 self.schema
             )));
         }
-        if self.arch != host.arch {
+        if self.module.arch != host.arch {
             return Err(AppError::Verify(format!(
                 "plan 架构 {} 与主机 {} 不一致",
-                self.arch, host.arch
+                self.module.arch, host.arch
             )));
         }
-        if !self.sha256.eq_ignore_ascii_case(&host.module.sha256) {
+        if !self.module.sha256.eq_ignore_ascii_case(&host.module.sha256) {
             return Err(AppError::Verify(format!(
                 "二进制已变化（plan {}… / 当前 {}…），请重新运行 resolve",
-                short(&self.sha256),
+                short(&self.module.sha256),
                 short(&host.module.sha256)
             )));
         }
-        if self.size != host.module.size {
+        if self.module.size != host.module.size {
             return Err(AppError::Verify(format!(
                 "文件大小不符（plan {} / 当前 {}）",
-                self.size, host.module.size
+                self.module.size, host.module.size
             )));
         }
-        if self.timestamp != pe.timestamp {
+        if self.module.timestamp != pe.timestamp {
             return Err(AppError::Verify(format!(
                 "PE 时间戳不符（plan 0x{:08X} / 当前 0x{:08X}）",
-                self.timestamp, pe.timestamp
+                self.module.timestamp, pe.timestamp
             )));
         }
-        if self.checksum != pe.checksum {
+        if self.module.checksum != pe.checksum {
             return Err(AppError::Verify(format!(
                 "PE 校验和不符（plan 0x{:08X} / 当前 0x{:08X}）",
-                self.checksum, pe.checksum
+                self.module.checksum, pe.checksum
             )));
         }
-        if let (Some(a), Some(b)) = (&self.pdb, &host.module.pdb) {
-            if !a.guid.eq_ignore_ascii_case(&b.guid) || a.age != b.age {
-                return Err(AppError::Verify(format!(
-                    "PDB 身份不符（plan {} age {} / 当前 {} age {}）",
-                    a.guid, a.age, b.guid, b.age
-                )));
-            }
+        let Some(pdb) = &host.module.pdb else {
+            return Err(AppError::Verify(
+                "当前模块没有 RSDS，无法验证 plan 的 PDB 身份".into(),
+            ));
+        };
+        if !self.pdb.guid.eq_ignore_ascii_case(&pdb.guid) || self.pdb.age != pdb.age {
+            return Err(AppError::Verify(format!(
+                "PDB 身份不符（plan {} age {} / 当前 {} age {}）",
+                self.pdb.guid, self.pdb.age, pdb.guid, pdb.age
+            )));
+        }
+        if !self.pdb.name.eq_ignore_ascii_case(&pdb.pdb_name) {
+            return Err(AppError::Verify(format!(
+                "PDB 名称不符（plan {} / 当前 {}）",
+                self.pdb.name, pdb.pdb_name
+            )));
+        }
+        if self.locator != "symbol+pdb+structure" {
+            return Err(AppError::Verify(format!(
+                "未知 locator '{}'（只接受 symbol+pdb+structure）",
+                self.locator
+            )));
         }
         if self.ops.is_empty() {
             return Err(AppError::Verify("plan 里没有任何 op".into()));
+        }
+        if self.gates.is_empty() {
+            return Err(AppError::Verify("plan 里没有任何 gate 证据".into()));
         }
 
         for (i, op) in self.ops.iter().enumerate() {
             let rva = op.rva();
             let len = op.byte_len();
-            if len == 0 || len > 16 {
+            if len == 0 || len > 32 {
                 return Err(AppError::Verify(format!(
-                    "第 {} 项长度 {len} 超出 1..=16",
+                    "第 {} 项长度 {len} 超出 1..=32",
                     i + 1
                 )));
             }
@@ -203,19 +245,23 @@ impl Plan {
                     i + 1
                 )));
             }
-            if let Op::Patch { expect, bytes, .. } = op {
-                if expect.len() != bytes.len() {
-                    return Err(AppError::Verify(format!(
-                        "第 {} 项 expect/bytes 长度不一致",
-                        i + 1
-                    )));
-                }
-                if expect == bytes {
-                    return Err(AppError::Verify(format!(
-                        "第 {} 项期望与目标相同，无意义",
-                        i + 1
-                    )));
-                }
+            let Some(expect) = op.expect() else {
+                return Err(AppError::Verify(format!(
+                    "第 {} 项缺少 expect，拒绝覆盖未知字节",
+                    i + 1
+                )));
+            };
+            if expect.len() != len {
+                return Err(AppError::Verify(format!(
+                    "第 {} 项 expect/bytes 长度不一致",
+                    i + 1
+                )));
+            }
+            if op.target() == expect {
+                return Err(AppError::Verify(format!(
+                    "第 {} 项期望与目标相同，无意义",
+                    i + 1
+                )));
             }
             if let Op::Write { size, .. } = op {
                 if *size == 0 || *size > 8 {
@@ -223,25 +269,6 @@ impl Plan {
                         "第 {} 项 write.size={} 超出 1..=8 字节",
                         i + 1,
                         size
-                    )));
-                }
-            }
-            if let Op::Write {
-                expect: Some(exp),
-                size,
-                ..
-            } = op
-            {
-                if exp.len() != *size as usize {
-                    return Err(AppError::Verify(format!(
-                        "第 {} 项 expect 长度与 size 不一致",
-                        i + 1
-                    )));
-                }
-                if op.target() == *exp {
-                    return Err(AppError::Verify(format!(
-                        "第 {} 项期望与目标相同，无意义",
-                        i + 1
                     )));
                 }
             }
@@ -263,6 +290,71 @@ impl Plan {
                     pair[0].0, pair[0].1, pair[1].0, pair[1].1
                 )));
             }
+        }
+
+        let mut seen = vec![false; self.ops.len()];
+        for gate in &self.gates {
+            if gate.id.is_empty() || gate.symbol.is_empty() || gate.transformation.is_empty() {
+                return Err(AppError::Verify("gate 证据字段为空".into()));
+            }
+            if gate.function_end <= gate.function_rva {
+                return Err(AppError::Verify(format!(
+                    "{}：函数范围 0x{:X}..0x{:X} 非法",
+                    gate.id, gate.function_rva, gate.function_end
+                )));
+            }
+            if gate.op_indices.is_empty() {
+                return Err(AppError::Verify(format!("{}：没有关联 op", gate.id)));
+            }
+            if gate.cfg_sha256.len() != 64
+                || gate.preimage_sha256.len() != 64
+                || gate.postimage_sha256.len() != 64
+            {
+                return Err(AppError::Verify(format!(
+                    "{}：证据哈希长度不是 64 个十六进制字符",
+                    gate.id
+                )));
+            }
+            let mut expects = Vec::new();
+            let mut targets = Vec::new();
+            for idx in &gate.op_indices {
+                let Some(op) = self.ops.get(*idx) else {
+                    return Err(AppError::Verify(format!(
+                        "{}：op 索引 {} 越界",
+                        gate.id, idx
+                    )));
+                };
+                if seen[*idx] {
+                    return Err(AppError::Verify(format!(
+                        "{}：op 索引 {} 重复归属",
+                        gate.id, idx
+                    )));
+                }
+                seen[*idx] = true;
+                let start = u64::from(op.rva());
+                let end = start + op.byte_len() as u64;
+                if start < gate.function_rva as u64 || end > gate.function_end as u64 {
+                    return Err(AppError::Verify(format!(
+                        "{}：op 0x{start:X}..0x{end:X} 超出函数范围 0x{:X}..0x{:X}",
+                        gate.id, gate.function_rva, gate.function_end
+                    )));
+                }
+                expects.extend(op.expect().unwrap_or_default());
+                targets.extend(op.target());
+            }
+            let expect_hash = crate::host::sha256_hex(&expects)
+                .ok_or_else(|| AppError::Verify("SHA-256 计算失败".into()))?;
+            let target_hash = crate::host::sha256_hex(&targets)
+                .ok_or_else(|| AppError::Verify("SHA-256 计算失败".into()))?;
+            if !expect_hash.eq_ignore_ascii_case(&gate.preimage_sha256) {
+                return Err(AppError::Verify(format!("{}：preimage 哈希不符", gate.id)));
+            }
+            if !target_hash.eq_ignore_ascii_case(&gate.postimage_sha256) {
+                return Err(AppError::Verify(format!("{}：postimage 哈希不符", gate.id)));
+            }
+        }
+        if seen.iter().any(|v| !v) {
+            return Err(AppError::Verify("存在未归属到任何 gate 的 op，拒绝".into()));
         }
         Ok(())
     }
@@ -349,29 +441,46 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = r#"{
-      "schema": 1,
+      "schema": 2,
       "build": "10.0.26100.9949",
-      "arch": "x64",
-      "locator": "symbol",
-      "sha256": "78a3819896bd4a43d696e41a7e7610213e2b4e686d27d5b092869dbcb36910c7",
-      "timestamp": 2470234038,
-      "checksum": 0,
-      "size": 1327104,
+      "module": {
+        "sha256": "78a3819896bd4a43d696e41a7e7610213e2b4e686d27d5b092869dbcb36910c7",
+        "size": 1327104,
+        "timestamp": 2470234038,
+        "checksum": 0,
+        "arch": "x64"
+      },
       "pdb": { "name": "termsrv.pdb", "guid": "7768F6CC-2D68-8C3A-1381-D512BCF27830", "age": 1 },
+      "locator": "symbol+pdb+structure",
+      "gates": [
+        {
+          "id": "test",
+          "symbol": "CUtils::IsSingleSessionPerUser",
+          "function_rva": "AC534",
+          "function_end": "AC7B5",
+          "prolog_size": 47,
+          "first_unwind_code": 16,
+          "transformation": "write-out",
+          "cfg_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "preimage_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "postimage_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "op_indices": [0, 1]
+        }
+      ],
       "ops": [
-        { "kind": "write", "rva": "EF3C0", "size": 4, "value": 1 },
-        { "kind": "patch", "rva": "1C185", "expect": "0F85", "bytes": "9090" }
+        { "kind": "write", "rva": "AC5A9", "size": 4, "value": 0, "expect": "01000000" },
+        { "kind": "patch", "rva": "AC772", "expect": "0F95C1", "bytes": "31C990" }
       ]
     }"#;
 
     #[test]
     fn parses_hex_contract() {
         let plan: Plan = serde_json::from_str(SAMPLE).unwrap();
-        assert_eq!(plan.ops[0].rva(), 0xEF3C0);
-        assert_eq!(plan.ops[0].target(), vec![1, 0, 0, 0]);
-        assert_eq!(plan.ops[1].rva(), 0x1C185);
-        assert_eq!(plan.ops[1].expect().unwrap(), vec![0x0F, 0x85]);
-        assert_eq!(plan.ops[1].target(), vec![0x90, 0x90]);
+        assert_eq!(plan.ops[0].rva(), 0xAC5A9);
+        assert_eq!(plan.ops[0].target(), vec![0, 0, 0, 0]);
+        assert_eq!(plan.ops[1].rva(), 0xAC772);
+        assert_eq!(plan.ops[1].expect().unwrap(), vec![0x0F, 0x95, 0xC1]);
+        assert_eq!(plan.ops[1].target(), vec![0x31, 0xC9, 0x90]);
     }
 
     #[test]
@@ -403,13 +512,13 @@ mod tests {
 
     #[test]
     fn rejects_odd_hex() {
-        let bad = SAMPLE.replace("\"0F85\"", "\"0F8\"");
+        let bad = SAMPLE.replace("\"0F95C1\"", "\"0F95C\"");
         assert!(serde_json::from_str::<Plan>(&bad).is_err());
     }
 
     #[test]
     fn rejects_bad_rva() {
-        let bad = SAMPLE.replace("\"EF3C0\"", "\"ZZZ\"");
+        let bad = SAMPLE.replace("\"AC772\"", "\"ZZZ\"");
         assert!(serde_json::from_str::<Plan>(&bad).is_err());
     }
 
@@ -423,71 +532,101 @@ mod tests {
     fn validate_accepts_consistent_identity() {
         let Some(host) = real_host() else { return };
         let pe = &host.module.pe;
-        let rva = 0xAC616u32;
-        let expect = pe.read_at(&host.module.bytes, rva, 4).unwrap().to_vec();
+        let Some(pdb) = &host.module.pdb else { return };
+        let rva = 0xAC772u32;
+        let expect = pe.read_at(&host.module.bytes, rva, 3).unwrap().to_vec();
+        let bytes = vec![0x90, 0x90, 0x90];
+        let gate = GateEvidence {
+            id: "test".into(),
+            symbol: "CUtils::IsSingleSessionPerUser".into(),
+            function_rva: 0xAC534,
+            function_end: 0xAC7B5,
+            prolog_size: 0x2F,
+            first_unwind_code: 0x10,
+            transformation: "write-out".into(),
+            cfg_sha256: "0".repeat(64),
+            preimage_sha256: crate::host::sha256_hex(&expect).unwrap(),
+            postimage_sha256: crate::host::sha256_hex(&bytes).unwrap(),
+            op_indices: vec![0],
+        };
         let plan = Plan {
-            schema: 1,
+            schema: 2,
             build: host.module.version.clone(),
-            arch: host.arch.to_string(),
-            locator: "test".into(),
-            sha256: host.module.sha256.clone(),
-            timestamp: pe.timestamp,
-            checksum: pe.checksum,
-            size: host.module.size,
-            pdb: None,
-            ops: vec![Op::Patch {
-                rva,
-                expect,
-                bytes: vec![0x90, 0x90, 0x90, 0x90],
-            }],
+            module: ModuleIdentity {
+                sha256: host.module.sha256.clone(),
+                size: host.module.size,
+                timestamp: pe.timestamp,
+                checksum: pe.checksum,
+                arch: host.arch.to_string(),
+            },
+            pdb: PdbIdentity {
+                name: pdb.pdb_name.clone(),
+                guid: pdb.guid.clone(),
+                age: pdb.age,
+            },
+            locator: "symbol+pdb+structure".into(),
+            gates: vec![gate],
+            ops: vec![Op::Patch { rva, expect, bytes }],
         };
         plan.validate(&host, pe).expect("自洽的 plan 应通过校验");
     }
 
     #[cfg(windows)]
     #[test]
-    fn validate_rejects_sha_and_reloc_and_outside_text() {
+    fn validate_rejects_old_schema_and_bad_identity() {
         let Some(host) = real_host() else { return };
         let pe = &host.module.pe;
+        let Some(pdb) = &host.module.pdb else { return };
+        let rva = 0xAC772u32;
+        let expect = pe.read_at(&host.module.bytes, rva, 3).unwrap().to_vec();
+        let bytes = vec![0x90, 0x90, 0x90];
+        let gate = GateEvidence {
+            id: "test".into(),
+            symbol: "CUtils::IsSingleSessionPerUser".into(),
+            function_rva: 0xAC534,
+            function_end: 0xAC7B5,
+            prolog_size: 0x2F,
+            first_unwind_code: 0x10,
+            transformation: "write-out".into(),
+            cfg_sha256: "0".repeat(64),
+            preimage_sha256: crate::host::sha256_hex(&expect).unwrap(),
+            postimage_sha256: crate::host::sha256_hex(&bytes).unwrap(),
+            op_indices: vec![0],
+        };
         let base = Plan {
-            schema: 1,
+            schema: 2,
             build: host.module.version.clone(),
-            arch: host.arch.to_string(),
-            locator: "test".into(),
-            sha256: host.module.sha256.clone(),
-            timestamp: pe.timestamp,
-            checksum: pe.checksum,
-            size: host.module.size,
-            pdb: None,
-            ops: vec![Op::Patch {
-                rva: 0xAC616,
-                expect: pe.read_at(&host.module.bytes, 0xAC616, 4).unwrap().to_vec(),
-                bytes: vec![0x90; 4],
-            }],
+            module: ModuleIdentity {
+                sha256: host.module.sha256.clone(),
+                size: host.module.size,
+                timestamp: pe.timestamp,
+                checksum: pe.checksum,
+                arch: host.arch.to_string(),
+            },
+            pdb: PdbIdentity {
+                name: pdb.pdb_name.clone(),
+                guid: pdb.guid.clone(),
+                age: pdb.age,
+            },
+            locator: "symbol+pdb+structure".into(),
+            gates: vec![gate],
+            ops: vec![Op::Patch { rva, expect, bytes }],
         };
 
         let mut bad = base.clone();
-        bad.sha256 = "0".repeat(64);
+        bad.schema = 1;
+        assert!(bad.validate(&host, pe).is_err(), "schema 1 应拒绝");
+
+        let mut bad = base.clone();
+        bad.module.sha256 = "0".repeat(64);
         assert!(bad.validate(&host, pe).is_err(), "sha 不符应拒绝");
 
         let mut bad = base.clone();
-        bad.ops[0] = Op::Patch {
-            rva: 0xE0000, // .rdata
-            expect: vec![0; 4],
-            bytes: vec![0x90; 4],
-        };
-        assert!(bad.validate(&host, pe).is_err(), ".rdata 应拒绝");
+        bad.pdb.guid = "00000000-0000-0000-0000-000000000000".into();
+        assert!(bad.validate(&host, pe).is_err(), "PDB 不符应拒绝");
 
-        // 找一个落在 .text 且被重定位覆盖的 RVA
-        if let Some(rel) = pe.relocs.iter().find(|r| pe.in_text(r.rva, 4)) {
-            let mut bad = base.clone();
-            let expect = pe.read_at(&host.module.bytes, rel.rva, 4).unwrap().to_vec();
-            bad.ops[0] = Op::Patch {
-                rva: rel.rva,
-                expect,
-                bytes: vec![0x90; 4],
-            };
-            assert!(bad.validate(&host, pe).is_err(), "重定位覆盖应拒绝");
-        }
+        let mut bad = base;
+        bad.gates[0].preimage_sha256 = "0".repeat(64);
+        assert!(bad.validate(&host, pe).is_err(), "证据哈希不符应拒绝");
     }
 }

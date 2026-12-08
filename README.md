@@ -2,7 +2,7 @@
 
 > English | [简体中文](README.zh-CN.md)
 
-Allow multiple accounts to connect over Remote Desktop to a single Windows 11 machine at the same time, while the local console session stays alive. The patch is written only into the memory of the running `termsrv.dll`: no files on disk, no registry changes, no services or drivers, and a failed attempt leaves nothing behind.
+Allow multiple accounts to connect over Remote Desktop to a single Windows 10/11 client machine at the same time, while the local console session stays alive. The patch is written only into the memory of the running `termsrv.dll`: no files on disk, no registry changes, no services or drivers, and a failed attempt leaves nothing behind.
 
 ![rdpmulti main window: all six status rows are green and the button reads "Enabled"](docs/images/gui-main.png)
 
@@ -12,14 +12,14 @@ The window is the whole workflow: live status, one-click enable, check, details,
 
 ## GUI (recommended)
 
-Download `rdpmulti.exe` from [Releases](https://github.com/31i45/rdpmulti/releases) and double-click it. **No PowerShell scripts are required**; installation, account preparation, enabling, checking, cleanup and uninstall all happen in one window.
+Download `rdpmulti-v0.3.0-win-x64.exe` from [Releases](https://github.com/31i45/rdpmulti/releases) and double-click it (the zip contains the same `rdpmulti.exe`). **No PowerShell scripts are required**; installation, account preparation, enabling, checking, cleanup and uninstall all happen in one window.
 
 - Requests administrator rights on startup (UAC), because configuring Remote Desktop and reading the system process need it.
 - Status overview: system, compatibility, remote service, multi-session patch, program installation and boot auto-apply.
 - One-click enable: locate, deploy, apply as SYSTEM and verify.
 - Remote account: create a password-protected test account, add it to Remote Desktop Users, enable RDP and firewall rules; clean up and restore later.
 - Operation log and details for every step, with readable failure reasons.
-- Native Windows 11 look: standard window, DWM rounded corners and dark-mode support, Direct2D/DirectWrite rendering, no WebView and no external runtime dependencies.
+- Native Windows 10/11 look: standard window, DWM rounded corners and dark-mode support, Direct2D/DirectWrite rendering, no WebView and no external runtime dependencies.
 
 > The executable is currently unsigned, so SmartScreen may show an "Unknown publisher" prompt. This is normal for unsigned software; only download from this project's Releases and verify the SHA-256 of the exe or zip listed there (the release also ships the raw exe next to the zip).
 
@@ -42,25 +42,25 @@ Download `rdpmulti.exe` from [Releases](https://github.com/31i45/rdpmulti/releas
 - Multi-account concurrency: different local accounts each get an independent remote session.
 - Console preserved: a remote connection no longer kicks the locally signed-in session.
 - Zero disk changes: the SHA-256 of `termsrv.dll` is identical before and after applying.
-- Supported: Windows 11 client x64 (Pro, Enterprise, Education, Pro Education, Pro for Workstations). Patch sites are located at runtime from the local build; there is no version table to maintain.
-- Not supported: multiple sessions for the same account, Home editions, Windows 10 (anchors unverified; locating refuses with `build_not_verified`), Windows Server (different session policy), ARM64/x86.
+- Supported: Windows 10/11 client x64 (Pro, Enterprise, Education, Pro Education, Pro for Workstations). Patch sites are located at runtime from the exact PDB for the local build; there is no version table to maintain.
+- Not supported: multiple sessions for the same account, Home editions, Windows Server (already multi-session), ARM64/x86.
 
 ## Support matrix
 
 | Item | Requirement |
 | --- | --- |
-| OS | Windows 11 client x64 (Pro, Enterprise, Education, Pro Education, Pro for Workstations; Home excluded) |
+| OS | Windows 10/11 client x64 (Pro, Enterprise, Education, Pro Education, Pro for Workstations; Home excluded) |
 | Tested | Windows 11 Enterprise 26300.9974 / `termsrv.dll` 10.0.26100.9949 |
-| Not covered | Windows 10 (explicitly refused as out of support), Windows Server, ARM64/x86 |
+| Not covered | Windows Server (already multi-session), Windows 10/11 Home (no RDP host), ARM64/x86 |
 | Privileges | GUI runs as administrator; `apply` runs from the SYSTEM boot task |
 | Network | Only one-click enable or `resolve` may contact the Microsoft symbol server when no valid plan exists; check/apply use no network |
-| Version handling | Detects the local build, architecture and edition at runtime; locates patch sites via the local PDB, falls back to feature scanning, refuses when neither can confirm |
+| Version handling | Detects the local build, architecture and edition at runtime; locates patch sites only from the exact PDB for the local `termsrv.dll` (RSDS GUID/age), and refuses when the PDB or structural proof is unavailable. A gate whose symbol is absent in that build is skipped as not present |
 
 ## How it works
 
-The locate stage finds four policy sites in the `.text` section of `termsrv.dll`: PDB symbols first, feature scanning as a fallback, and it refuses when the two disagree. The result is checked against relocations and written to `plan.json` together with the binary fingerprint.
+The locate stage finds the policy sites present in that build's `.text` section of `termsrv.dll` from the exact PDB selected by the binary's RSDS GUID/age. Function RVAs come from `SymFromNameW`, function bounds from `.pdata`, and the in-function patch is synthesized and structurally verified inside that exact range. There is no string-scan fallback: if the PDB is missing or the structure cannot be proven, `resolve` refuses to write a plan. The result is checked against relocations and written to `plan.json` together with the binary and PDB fingerprints.
 
-The apply stage runs as SYSTEM, verifies the original bytes of every item, suspends the target process threads, writes, and reads back. Any failure triggers an in-order rollback of what was already written.
+The apply stage runs as SYSTEM, verifies the original bytes of every item, suspends all target process threads for the whole batch, writes, flushes, and reads back. Any failure triggers an in-order rollback of what was already written.
 
 | Gate | Symbol | Effect |
 | --- | --- | --- |
@@ -139,7 +139,7 @@ The screenshot above is the acceptance run on Windows 11 Enterprise 26300.9974: 
 - The task runs `apply` as SYSTEM about 30 seconds after boot, with an explicit `C:\Program Files\rdpmulti\plan.json`.
 - TermService reloads `termsrv.dll` on every start, which wipes the in-memory patch; the task re-applies it.
 - Therefore remote connections may still be rejected **30–60 seconds after a reboot**; wait a moment.
-- If the task fails (for example the binary changed after a Windows update), it writes nothing; the status shows "Locate required" or `0/4`. Click "One-click enable" again.
+- If the task fails (for example the binary changed after a Windows update), it writes nothing; the status shows "Locate required" or `0/N` (N is the gate count for this build). Click "One-click enable" again.
 
 ## Command line (optional)
 
@@ -159,7 +159,7 @@ Exit codes: 0 usable / 1 usage error / 2 unsupported / 3 write failed / 4 verifi
 - `check` requires administrator: it opens the SYSTEM process to read memory.
 - `resolve` writes `plan.json` to the current directory by default. The default symbol cache needs administrator rights to tighten its ACL; normal users should pass `--sym-dir` pointing at their own directory.
 - `check` / `apply` read `plan.json` from the **executable's directory** by default; use `--plan` to override.
-- `resolve --offline` disables PDB downloads; a matching local PDB is still used for symbol lookup and cross-checking. `--sym-dir` / `--pdb` point at an existing symbol directory or PDB file.
+- `resolve --offline` disables PDB downloads; a matching local PDB is still loaded and verified against the binary's RSDS GUID/age. `--sym-dir` / `--pdb` point at an existing symbol directory or PDB file.
 - `apply` must run as SYSTEM; the GUI does this through the registered boot task.
 
 Sample `check` output (messages are in Chinese):
@@ -188,7 +188,7 @@ Sample `check` output (messages are in Chinese):
 
 ## Day-to-day operations
 
-- **After Windows updates**: open the GUI. If "Compatibility" says re-adapt or the patch shows `0/4`, click "One-click enable"; it re-locates and deploys automatically.
+- **After Windows updates**: open the GUI. If "Compatibility" says re-adapt or the patch shows `0/N`, click "One-click enable"; it re-locates and deploys automatically.
 - **Switching versions**: run the new executable and click "One-click enable"; it overwrites the installation and syncs the plan.
 - **Status only**: open the window, or click "Check".
 - **Temporary restore**: `Restart-Service TermService`, no uninstall needed.
@@ -199,8 +199,8 @@ Sample `check` output (messages are in Chinese):
 | --- | --- |
 | Remote connection fails with `0x704` | Policy rejection at connect time; confirm the status is "Enabled" and the service has not restarted since |
 | "Connection limit reached" | Same as above; usually `def_policy` is not applied |
-| Host unsupported | Home edition, non-x64, TermService disabled; Server and Windows 10 are out of scope |
-| “Windows 10 is out of support” | Patch anchors were only verified on Windows 11; Windows 10 is refused explicitly |
+| Host unsupported | Home edition, non-x64, TermService disabled, Server, or build < 10240 |
+| Locating refuses on an older build | The matching PDB is missing or the gate structure cannot be proven; there is no scan fallback |
 | Compatibility says re-adapt / changed binary | A Windows update replaced `termsrv.dll`; click "One-click enable" to re-locate and deploy |
 | Missing plan.json | The default path is next to the executable; use one-click enable or CLI `--plan` |
 | Check requires administrator | Start the GUI or PowerShell elevated |
@@ -246,7 +246,7 @@ src/bin/disas.rs     Dev tool: disassemble and verify patch sites
 
 - No multi-session for the same account (Windows session model).
 - The patch must be re-applied after every TermService start; the boot task compensates, with a window of up to 30 seconds.
-- Patch sites are determined dynamically from the **local binary and its symbols**, not from a hardcoded version table: symbols first, feature scanning as fallback, refusal when neither confirms.
+- Patch sites are determined dynamically from the **local binary and its exact symbols**, not from a hardcoded version table: RSDS → exact PDB → `SymFromNameW` RVA → `.pdata` bounds → in-function synthesis; refusal when the PDB or structural proof is unavailable.
 - The Windows App on phones cannot show the remote IME candidate window; enable the touch keyboard or use a physical keyboard.
 
 ## Roadmap and open tasks
@@ -255,7 +255,7 @@ These are intentions, not commitments; the current release is fully usable witho
 
 - **Code signing (planned).** The executable is unsigned, so SmartScreen may show "Unknown publisher". An OV/EV Authenticode certificate requires identity verification and a recurring fee. Once one is available, the release workflow will sign `rdpmulti.exe` and timestamp it, and the signer identity will be documented here. Until then, download only from Releases and verify the published SHA-256.
 - **English UI (planned).** GUI and CLI messages are Chinese today; an English translation is a separate, self-contained change.
-- **Automated end-to-end check (planned).** A Windows 11 VM test that reboots, connects a second account and asserts `qwinsta` shows two Active sessions.
+- **Automated end-to-end check (planned).** Windows 10/11 VM tests that reboot, connect a second account and assert `qwinsta` shows two Active sessions. Windows 10 has not yet been run on real hardware.
 - **Keeping up with Windows updates (ongoing).** Patch sites are located from the local binary at runtime. A build that cannot be confirmed is refused safely; reports with the `termsrv.dll` version are welcome.
 
 ## License

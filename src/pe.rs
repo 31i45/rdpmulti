@@ -62,6 +62,18 @@ pub struct Parsed {
     pub relocs: Vec<Reloc>,
     pub debug: Option<DebugInfo>,
     pub functions: Vec<(u32, u32)>,
+    /// (函数 begin, .xdata UNWIND_INFO RVA)，与 `functions` 一一对应。
+    pub unwind: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnwindInfo {
+    pub version: u8,
+    pub flags: u8,
+    pub prolog_size: u8,
+    /// `UNWIND_CODE` 中最小的 CodeOffset；叶子函数没有 code，返回 `u8::MAX`。
+    pub first_code_offset: u8,
+    pub chained: bool,
 }
 
 fn u16_at(b: &[u8], off: usize) -> Option<u16> {
@@ -167,6 +179,7 @@ impl Parsed {
             relocs: Vec::new(),
             debug: None,
             functions: Vec::new(),
+            unwind: Vec::new(),
         };
 
         let (reloc_rva, reloc_size) = dir(5).ok_or("读不到重定位数据目录")?;
@@ -179,7 +192,9 @@ impl Parsed {
             parsed.debug = parse_debug(b, &parsed, dbg_rva, dbg_size);
         }
 
-        parsed.functions = parse_pdata(b, &parsed);
+        let (functions, unwind) = parse_pdata(b, &parsed);
+        parsed.functions = functions;
+        parsed.unwind = unwind;
 
         Ok(parsed)
     }
@@ -259,6 +274,67 @@ impl Parsed {
             None
         }
     }
+
+    /// `.pdata` 精确函数范围（begin/end）。
+    pub fn function_range(&self, rva: u32) -> Option<(u32, u32)> {
+        self.function_at(rva)
+    }
+
+    /// 解析函数 begin 对应的 `.xdata` UNWIND_INFO。
+    pub fn unwind_info(&self, bytes: &[u8], function_begin: u32) -> Option<UnwindInfo> {
+        let unwind_rva = self
+            .unwind
+            .binary_search_by_key(&function_begin, |(begin, _)| *begin)
+            .ok()
+            .map(|i| self.unwind[i].1)?;
+        if unwind_rva == 0 {
+            return Some(UnwindInfo {
+                version: 0,
+                flags: 0,
+                prolog_size: 0,
+                first_code_offset: u8::MAX,
+                chained: false,
+            });
+        }
+        let header = self.read_at(bytes, unwind_rva, 4)?;
+        let version = header[0] & 0x7;
+        let flags = header[0] >> 3;
+        let prolog_size = header[1];
+        let count = header[2] as usize;
+        let chained = flags & 0x4 != 0;
+        let code_bytes = self.read_at(bytes, unwind_rva + 4, count * 2)?;
+        let mut first = u8::MAX;
+        let mut slot = 0usize;
+        while slot < count {
+            let pair = &code_bytes[slot * 2..slot * 2 + 2];
+            // UNWIND_CODE.CodeOffset 是第一个字节的完整 8 位值。
+            first = first.min(pair[0]);
+            let op = pair[1] & 0x0F;
+            let extra = match op {
+                // UWOP_ALLOC_LARGE：OpInfo=0 占 2 槽，OpInfo=1 占 3 槽。
+                1 => {
+                    if pair[1] >> 4 == 0 {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                // UWOP_SAVE_NONVOL / UWOP_SAVE_XMM128：2 槽。
+                4 | 8 => 1,
+                // UWOP_SAVE_NONVOL_FAR / UWOP_SAVE_XMM128_FAR：3 槽。
+                5 | 9 => 2,
+                _ => 0,
+            };
+            slot += 1 + extra;
+        }
+        Some(UnwindInfo {
+            version,
+            flags,
+            prolog_size,
+            first_code_offset: first,
+            chained,
+        })
+    }
 }
 
 fn parse_relocs(b: &[u8], pe: &Parsed, rva: u32, size: u32) -> Vec<Reloc> {
@@ -337,27 +413,34 @@ fn parse_debug(b: &[u8], pe: &Parsed, rva: u32, size: u32) -> Option<DebugInfo> 
     None
 }
 
-fn parse_pdata(b: &[u8], pe: &Parsed) -> Vec<(u32, u32)> {
+type PdataTables = (Vec<(u32, u32)>, Vec<(u32, u32)>);
+
+fn parse_pdata(b: &[u8], pe: &Parsed) -> PdataTables {
     let mut out = Vec::new();
+    let mut unwind = Vec::new();
     let sec = match pe.section(".pdata") {
         Some(s) => s,
-        None => return out,
+        None => return (out, unwind),
     };
     let count = (sec.vsize / 12) as usize;
     let Some(base) = pe.offset_of(sec.va) else {
-        return out;
+        return (out, unwind);
     };
     for i in 0..count {
         let e = base + i * 12;
-        let (Some(begin), Some(end)) = (u32_at(b, e), u32_at(b, e + 4)) else {
+        let (Some(begin), Some(end), Some(unwind_rva)) =
+            (u32_at(b, e), u32_at(b, e + 4), u32_at(b, e + 8))
+        else {
             break;
         };
         if begin != 0 && end > begin {
             out.push((begin, end));
+            unwind.push((begin, unwind_rva));
         }
     }
     out.sort_unstable();
-    out
+    unwind.sort_unstable();
+    (out, unwind)
 }
 
 #[cfg(windows)]

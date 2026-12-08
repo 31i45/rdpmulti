@@ -140,7 +140,9 @@ pub fn run(host: &HostProfile, plan: &Plan) -> AppResult<Outcome> {
         });
     }
 
-    // 第二遍：按顺序写，任何一项失败就逆序回滚。
+    // 第二遍：先冻结目标进程全部线程，再按顺序写；任何一项失败就逆序回滚。
+    // 冻结窗口覆盖所有 op，避免线程执行到“写了一半”的指令流。
+    let _frozen = proc::suspend_threads(pid)?;
     let mut done: Vec<(u64, Vec<u8>)> = Vec::new();
     for (i, op) in plan.ops.iter().enumerate() {
         if matches!(states[i], OpState::Applied) {
